@@ -1,0 +1,65 @@
+#target{
+    width:100px;
+    height: 100px;
+    margin:100px;
+    border: 1px solid black;
+    background-color: gray;
+}
+#target:hover{
+    cursor: pointer;
+    animation-name: flip;
+    animation-duration: 0.7s;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: 4;
+    animation-direction: normal
+    ;animation-fill-mode: both;
+    /* transform:translate(500px,0px);
+    transition:1s; */
+    /* transition-delay: 1s;
+    transition-duration: 3s; */
+    /* transition-timing-function: cubic-bezier(1,1,1,1); */
+} 
+target:active{
+    animation-play-state: paused;
+}
+@keyframes naruto{
+    0%{
+        background-color: green;
+        transform: rotate(90deg);
+    }
+    50%{
+        background-color: violet;
+        transform: rotate(180deg);
+
+    }
+    100%{
+        background-color: coral;
+        transform: rotate(270deg);
+
+    }
+}
+
+@keyframes bounce{
+    0%,100%{}
+    50%{
+        transform: translateY(-50px);
+        border-radius: 9999px;
+    }
+}
+@keyframes heartbeat {
+  0%, 100% { transform: scale(1); }
+  15%, 45% { transform: scale(1.25); }
+  30%      { transform: scale(1.05); }
+}
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  20%      { transform: translateX(-12px) rotate(-6deg); }
+  40%      { transform: translateX(12px) rotate(6deg); }
+  60%      { transform: translateX(-8px) rotate(-4deg); }
+  80%      { transform: translateX(8px) rotate(4deg); }
+}
+@keyframes flip {
+  0%   { transform: perspective(400px) rotateY(0); }
+  50%  { transform: perspective(400px) rotateY(180deg); }
+  100% { transform: perspective(400px) rotateY(360deg); }
+}
