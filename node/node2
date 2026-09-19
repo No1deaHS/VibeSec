@@ -1,0 +1,54 @@
+// [학습용 주석 버전] 비즈니스 로직 + DB 접근(Prisma)을 담당하는 서비스 계층.
+// 컨트롤러는 이 파일의 함수들만 호출하고, DB 관련 코드는 여기 안에만 존재합니다.
+
+const prisma = require('../lib/prisma');            // 앱 전체에서 재사용하는 Prisma 클라이언트 (싱글턴)
+const AppError = require('../utils/AppError');       // statusCode를 담을 수 있는 커스텀 에러 클래스
+
+async function findAll() {
+  return prisma.device.findMany({ orderBy: { id: 'asc' } });
+  // SQL로 치면: SELECT * FROM devices ORDER BY id ASC
+}
+
+async function findById(id) {
+  const device = await prisma.device.findUnique({ where: { id } });
+  // SQL로 치면: SELECT * FROM devices WHERE id = ? LIMIT 1
+
+  if (!device) {
+    // 찾지 못하면 AppError를 던짐 -> 전역 에러 핸들러(errorHandler.js)가 잡아서 404 응답으로 변환
+    throw new AppError(`디바이스를 찾을 수 없습니다. id=${id}`, 404);
+  }
+  return device;
+}
+
+async function create({ name, location }) {
+  return prisma.device.create({
+    data: { name, location, status: 'ACTIVE', lastSignalAt: new Date() },
+    // SQL로 치면: INSERT INTO devices (name, location, status, lastSignalAt) VALUES (...)
+  });
+}
+
+async function update(id, { name, location }) {
+  await findById(id);                                // 존재하지 않으면 여기서 먼저 404를 던짐 (아래 update 실행 전에 확인)
+  return prisma.device.update({
+    where: { id },
+    data: { name, location },
+    // SQL로 치면: UPDATE devices SET name = ?, location = ? WHERE id = ?
+  });
+}
+
+async function updateStatus(id, status) {
+  await findById(id);
+  return prisma.device.update({
+    where: { id },
+    data: { status, lastSignalAt: new Date() },       // 상태가 바뀔 때마다 마지막 신호 시각도 함께 갱신
+  });
+}
+
+async function remove(id) {
+  await findById(id);
+  await prisma.device.delete({ where: { id } });
+  // SQL로 치면: DELETE FROM devices WHERE id = ?
+}
+
+// 컨트롤러(device.controller.js)에서 이 함수들을 이름으로 꺼내 쓸 수 있도록 내보냄
+module.exports = { findAll, findById, create, update, updateStatus, remove };

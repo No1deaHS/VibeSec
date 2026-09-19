@@ -1,0 +1,65 @@
+package com.example.safetydevice.controller;
+
+import com.example.safetydevice.dto.DeviceRequest;
+import com.example.safetydevice.dto.DeviceResponse;
+import com.example.safetydevice.dto.DeviceStatusRequest;
+import com.example.safetydevice.service.DeviceService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+/**
+ * [학습용 주석 버전] 디바이스 CRUD REST API 컨트롤러.
+ * 각 어노테이션과 메서드가 어떤 HTTP 요청을 어떻게 처리하는지 줄마다 설명을 달았습니다.
+ */
+@RestController                          // 이 클래스의 메서드 반환값이 그대로 JSON 응답 바디가 됨 (View 없이 데이터만 반환)
+@RequestMapping("/api/devices")          // 이 컨트롤러의 모든 URL은 "/api/devices"로 시작
+@RequiredArgsConstructor                 // final 필드(deviceService)를 받는 생성자를 Lombok이 자동 생성 -> 생성자 주입(DI)
+public class DeviceController {
+
+    private final DeviceService deviceService;   // 실제 로직은 서비스에 위임 (컨트롤러는 얇게 유지)
+
+    @GetMapping                                   // GET /api/devices
+    public ResponseEntity<List<DeviceResponse>> getDevices() {
+        return ResponseEntity.ok(deviceService.findAll()); // 200 OK + 전체 목록 반환
+    }
+
+    @GetMapping("/{id}")                          // GET /api/devices/3  ({id} 자리의 3이 파라미터로 들어옴)
+    public ResponseEntity<DeviceResponse> getDevice(@PathVariable Long id) { // URL 경로값을 id 변수로 바인딩
+        return ResponseEntity.ok(deviceService.findById(id));
+    }
+
+    @PostMapping                                  // POST /api/devices
+    public ResponseEntity<DeviceResponse> createDevice(
+            @Valid @RequestBody DeviceRequest request // 요청 JSON -> DeviceRequest로 변환 + @Valid로 유효성 검증
+    ) {
+        DeviceResponse response = deviceService.create(request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response); // 201 Created + 생성된 리소스 반환
+    }
+
+    @PutMapping("/{id}")                          // PUT /api/devices/3
+    public ResponseEntity<DeviceResponse> updateDevice(
+            @PathVariable Long id,
+            @Valid @RequestBody DeviceRequest request
+    ) {
+        return ResponseEntity.ok(deviceService.update(id, request)); // 200 OK + 수정된 리소스 반환
+    }
+
+    @PatchMapping("/{id}/status")                 // PATCH /api/devices/3/status (상태값만 부분 수정)
+    public ResponseEntity<DeviceResponse> updateStatus(
+            @PathVariable Long id,
+            @Valid @RequestBody DeviceStatusRequest request
+    ) {
+        return ResponseEntity.ok(deviceService.updateStatus(id, request.getStatus()));
+    }
+
+    @DeleteMapping("/{id}")                       // DELETE /api/devices/3
+    public ResponseEntity<Void> deleteDevice(@PathVariable Long id) {
+        deviceService.delete(id);
+        return ResponseEntity.noContent().build(); // 204 No Content (성공했지만 반환할 본문이 없음)
+    }
+}

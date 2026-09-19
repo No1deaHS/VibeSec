@@ -1,0 +1,57 @@
+package com.example.safetydevice.domain;
+
+import jakarta.persistence.*;
+import lombok.AccessLevel;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+import java.time.LocalDateTime;
+
+/**
+ * [학습용 주석 버전] 안전 디바이스 엔티티 — DB 테이블과 매핑되는 도메인 모델.
+ * 한 줄 한 줄에 이 줄이 무엇을 하는지 주석을 달아뒀습니다.
+ */
+@Entity                                          // 이 클래스가 DB 테이블과 매핑됨을 표시
+@Table(name = "devices")                         // 매핑될 테이블 이름 지정
+@Getter                                          // Lombok: 모든 필드의 getter 자동 생성
+@Setter                                          // Lombok: 모든 필드의 setter 자동 생성
+@NoArgsConstructor(access = AccessLevel.PROTECTED) // JPA는 기본 생성자가 필요하지만, 외부에서 마음대로 생성하지 못하게 protected로 제한
+public class Device {
+
+    @Id                                           // 기본키(PK) 필드임을 표시
+    @GeneratedValue(strategy = GenerationType.IDENTITY) // DB가 자동으로 값을 증가시켜 채움 (auto_increment)
+    private Long id;                              // 디바이스 고유 번호
+
+    @Column(nullable = false, length = 100)       // NOT NULL, 최대 길이 100인 컬럼
+    private String name;                          // 디바이스 이름 (예: "1번 헬멧")
+
+    @Column(nullable = false, length = 50)        // NOT NULL, 최대 길이 50인 컬럼
+    private String location;                      // 설치 위치 (예: "A동 3층 작업장")
+
+    @Enumerated(EnumType.STRING)                  // enum을 숫자(0,1,2)가 아닌 문자열("ACTIVE" 등)로 저장
+    @Column(nullable = false, length = 20)
+    private DeviceStatus status;                  // ACTIVE / WARNING / INACTIVE
+
+    private LocalDateTime lastSignalAt;           // 마지막 신호 수신 시각 (센서가 보고한 시각)
+
+    @Builder                                      // 이 생성자를 기준으로 Device.builder()... 형태의 빌더를 생성
+    public Device(String name, String location, DeviceStatus status) {
+        this.name = name;                         // 빌더로 넘어온 값을 필드에 대입
+        this.location = location;
+        this.status = status;
+        this.lastSignalAt = LocalDateTime.now();  // 생성 시점을 최초 신호 시각으로 기록
+    }
+
+    /** 비즈니스 로직은 엔티티 안에 두는 것이 응집도가 높습니다 (Rich Domain Model). */
+    public void updateStatus(DeviceStatus status) {
+        this.status = status;                     // 상태 변경 (예: 센서 이상 감지 시 WARNING으로)
+        this.lastSignalAt = LocalDateTime.now();  // 상태가 바뀐 시점 = 새로운 신호 수신 시점으로 갱신
+    }
+
+    public void updateInfo(String name, String location) {
+        this.name = name;                         // 이름/위치만 수정 (상태는 건드리지 않음)
+        this.location = location;
+    }
+}

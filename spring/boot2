@@ -1,0 +1,75 @@
+package com.example.safetydevice.service;
+
+import com.example.safetydevice.domain.Device;
+import com.example.safetydevice.domain.DeviceStatus;
+import com.example.safetydevice.dto.DeviceRequest;
+import com.example.safetydevice.dto.DeviceResponse;
+import com.example.safetydevice.exception.DeviceNotFoundException;
+import com.example.safetydevice.repository.DeviceRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+/**
+ * [학습용 주석 버전] 비즈니스 로직 계층.
+ * 컨트롤러는 이 서비스를 호출만 하고, 실제 트랜잭션/도메인 규칙 처리는 여기서 담당합니다.
+ */
+@Service                       // 스프링이 관리하는 비즈니스 로직 빈(Bean)으로 등록
+@RequiredArgsConstructor       // final 필드 생성자를 Lombok이 자동 생성 -> @Autowired 없이도 생성자 주입
+@Transactional(readOnly = true) // 클래스 기본값: 읽기 전용 트랜잭션 (조회 성능 최적화, 실수로 쓰기 방지)
+public class DeviceService {
+
+    private final DeviceRepository deviceRepository; // DB 접근은 리포지토리에 위임
+
+    public List<DeviceResponse> findAll() {
+        return deviceRepository.findAll().stream()   // DB에서 전체 조회 (SELECT * FROM devices)
+                .map(DeviceResponse::from)            // 엔티티 하나하나를 응답 DTO로 변환
+                .toList();                             // 스트림 결과를 List로 수집
+    }
+
+    public DeviceResponse findById(Long id) {
+        Device device = getDeviceOrThrow(id);         // 없으면 예외를 던지는 공통 메서드 재사용
+        return DeviceResponse.from(device);
+    }
+
+    @Transactional                         // 쓰기 작업이므로 클래스 기본값(readOnly=true)을 오버라이드
+    public DeviceResponse create(DeviceRequest request) {
+        Device device = Device.builder()   // 빌더 패턴으로 엔티티 생성 (생성자 파라미터 순서를 외울 필요 없음)
+                .name(request.getName())
+                .location(request.getLocation())
+                .status(DeviceStatus.ACTIVE) // 새 디바이스는 기본적으로 ACTIVE 상태로 시작
+                .build();
+
+        Device saved = deviceRepository.save(device); // INSERT 쿼리 실행, PK가 채워진 엔티티가 반환됨
+        return DeviceResponse.from(saved);
+    }
+
+    @Transactional
+    public DeviceResponse update(Long id, DeviceRequest request) {
+        Device device = getDeviceOrThrow(id);
+        device.updateInfo(request.getName(), request.getLocation());
+        // 주의: save()를 호출하지 않아도 트랜잭션이 끝날 때 변경 감지(dirty checking)로 UPDATE 쿼리가 자동 실행됨
+        return DeviceResponse.from(device);
+    }
+
+    @Transactional
+    public DeviceResponse updateStatus(Long id, DeviceStatus status) {
+        Device device = getDeviceOrThrow(id);
+        device.updateStatus(status);                  // 엔티티의 비즈니스 메서드를 통해 상태 변경
+        return DeviceResponse.from(device);
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        Device device = getDeviceOrThrow(id);
+        deviceRepository.delete(device);               // DELETE 쿼리 실행
+    }
+
+    // 여러 메서드에서 반복되는 "id로 찾고, 없으면 404 예외" 로직을 private 메서드로 추출
+    private Device getDeviceOrThrow(Long id) {
+        return deviceRepository.findById(id)          // Optional<Device> 반환
+                .orElseThrow(() -> new DeviceNotFoundException(id)); // 값이 없으면 커스텀 예외 발생
+    }
+}
