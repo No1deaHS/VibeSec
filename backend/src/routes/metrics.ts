@@ -27,7 +27,7 @@ export const metricsRoutes: FastifyPluginAsync<MetricsRouteOptions> = async (app
         tags: ['지표'],
         summary: '성과 지표: 탐지 정확도·채택률 (+ 오탐 신고율·스캔 완료율)',
         description:
-          'detection: 라벨된 벤치마크(규칙 12종 × 취약 5 + 안전 5) 기준 Precision/Recall. adoption: 채택 ÷ 유효 추천(VALID)이 제공된 취약점 수 (내 계정 기준).',
+          'detection: 라벨된 벤치마크(규칙 12종 × 취약 5 + 안전 5, HTML XSS 사례 포함) 기준 Precision/Recall. adoption: 채택 ÷ 유효 추천(VALID)이 제공된 취약점 수 (내 계정 기준).',
         security: bearerAuth,
         response: {
           200: {

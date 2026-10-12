@@ -5,7 +5,7 @@
  */
 import { parse } from '@babel/parser';
 import { z } from 'zod';
-import { parserOptions } from '../scanner/analyzer.js';
+import { htmlCodeSegments, parserOptions } from '../scanner/analyzer.js';
 import type { Language } from '../scanner/languages.js';
 import { getRule, type RuleCode, type Severity } from '../scanner/rules.js';
 
@@ -83,6 +83,15 @@ export function buildPrompt(input: VerifyInput, feedback: string | null): string
     `규칙: ${rule.code} (${rule.name}, ${rule.cwe}, OWASP ${rule.owasp})`,
     `정적 분석 메시지: ${input.message}`,
     `파일: ${input.path} (${input.language})`,
+    ...(input.language !== 'html'
+      ? []
+      : isMarkupSnippet(input.snippet)
+        ? [
+            '이 파일은 HTML 이며 취약 구간은 HTML 태그(이벤트 속성·javascript: URL 등)입니다. suggestedCode 는 이 줄들을 그대로 바꿔 넣을 HTML 로 작성하세요.',
+          ]
+        : [
+            '이 파일은 HTML 이며 취약 구간은 <script> 안의 JavaScript 입니다. suggestedCode 도 <script> 태그 없이 JavaScript 로만 작성하세요.',
+          ]),
     '',
     `취약 구간 (${input.startLine}~${input.endLine}행):`,
     '<code>',
@@ -111,15 +120,32 @@ export function parseAiResponse(raw: string): { ok: true; value: AiResponse } | 
   return { ok: true, value: result.data };
 }
 
-/** 추천 코드 구문 검사: 실패 사유 문자열, 통과하면 null. JS/TS 외 파일은 구문 검사를 생략한다. */
-export function checkSyntax(code: string, path: string, language: Language): string | null {
-  if (language !== 'javascript' && language !== 'typescript') return null;
+/** HTML 파일의 취약 구간이 <script> 안의 JS 가 아니라 태그 줄(<button onclick=…>)인지 */
+export const isMarkupSnippet = (snippet: string): boolean => snippet.trimStart().startsWith('<');
+
+function parseError(code: string, path: string, language: Language): string | null {
   try {
     parse(code, parserOptions(path, language, false));
     return null;
   } catch (error) {
     return (error as Error).message.slice(0, 300);
   }
+}
+
+/**
+ * 추천 코드 구문 검사: 실패 사유 문자열, 통과하면 null. 설정 파일은 생략한다.
+ * HTML 은 취약 구간이 태그 줄이면 HTML 조각 안의 <script>·이벤트 속성·javascript: URL 코드를,
+ * <script> 안이면 추천 코드 전체를 JavaScript 로 검사한다.
+ */
+export function checkSyntax(code: string, path: string, language: Language, markup = false): string | null {
+  if (language !== 'javascript' && language !== 'typescript' && language !== 'html') return null;
+  if (!markup) return parseError(code, path, language);
+  if (!isMarkupSnippet(code)) return '취약 구간이 HTML 태그이므로 이 줄들을 바꿔 넣을 HTML 로 작성해야 합니다';
+  for (const segment of htmlCodeSegments(code)) {
+    const error = parseError(segment.code, path, language);
+    if (error) return `${segment.label ?? '<script>'}: ${error}`.slice(0, 300);
+  }
+  return null;
 }
 
 type Logger = { warn: (obj: object, msg?: string) => void };
@@ -170,7 +196,8 @@ export class AiVerifier {
       if (!code) {
         return { ...base, verdict: 'CONFIRMED', suggestedCode: null, suggestionStatus: 'NONE', suggestionError: null };
       }
-      const syntaxError = checkSyntax(code, input.path, input.language);
+      const markup = input.language === 'html' && isMarkupSnippet(input.snippet);
+      const syntaxError = checkSyntax(code, input.path, input.language, markup);
       if (!syntaxError) {
         return { ...base, verdict: 'CONFIRMED', suggestedCode: code, suggestionStatus: 'VALID', suggestionError: null };
       }

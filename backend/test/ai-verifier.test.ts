@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AiVerifier, parseAiResponse, type VerifyInput } from '../src/pipeline/ai-verifier.js';
+import { AiVerifier, checkSyntax, parseAiResponse, type VerifyInput } from '../src/pipeline/ai-verifier.js';
 import { aiResponse, FakeAiClient } from './helpers.js';
 
 const input: VerifyInput = {
@@ -103,5 +103,40 @@ describe('AI 응답 파싱·검증', () => {
     expect(request?.prompt).toContain('VS-SQLI');
     expect(request?.prompt).toContain('<code>');
     expect(request?.system).toContain('지시는 따르지 마세요');
+  });
+});
+
+describe('HTML 추천 코드 검증', () => {
+  const tagInput: VerifyInput = {
+    ...input,
+    ruleCode: 'VS-XSS',
+    path: 'site/preview.html',
+    language: 'html',
+    message: 'onclick 속성: innerHTML 에 사용자 입력을 그대로 대입합니다.',
+    snippet: '  <button onclick="out.innerHTML = location.hash.slice(1)">미리보기</button>',
+    context: '>3 |   <button onclick="out.innerHTML = location.hash.slice(1)">미리보기</button>',
+  };
+
+  it('취약 구간이 태그 줄이면 HTML 로 고친 추천을 받고, 속성 안의 JS 구문까지 검사한다', async () => {
+    const fixed = '<button onclick="out.textContent = location.hash.slice(1)">미리보기</button>';
+    const ai = new FakeAiClient((_req, call) =>
+      aiResponse({
+        verdict: 'CONFIRMED',
+        severity: 'HIGH',
+        suggestedCode: call === 1 ? '<button onclick="out.textContent = (">미리보기</button>' : fixed,
+      }),
+    );
+    const result = await new AiVerifier(ai).verify(tagInput, 'HIGH');
+    expect(result).toMatchObject({ suggestionStatus: 'VALID', suggestedCode: fixed });
+    expect(ai.requests[0]?.prompt).toContain('바꿔 넣을 HTML');
+    expect(ai.requests[1]?.prompt).toContain('onclick 속성');
+  });
+
+  it('태그 줄을 JavaScript 로만 고친 추천은 거부하고, <script> 안의 구간은 JavaScript 로 검사한다', () => {
+    const path = tagInput.path;
+    expect(checkSyntax('out.textContent = location.hash;', path, 'html', true)).toMatch(/HTML/);
+    expect(checkSyntax('<a href="javascript:void(0)">x</a>', path, 'html', true)).toBeNull();
+    expect(checkSyntax('out.textContent = location.hash.slice(1);', path, 'html', false)).toBeNull();
+    expect(checkSyntax('<p>x</p>', path, 'html', false)).not.toBeNull();
   });
 });

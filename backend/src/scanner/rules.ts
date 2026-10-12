@@ -48,7 +48,8 @@ export interface Rule {
   guideMd: string;
 }
 
-const JS_TS: readonly Language[] = ['javascript', 'typescript'];
+/** JS 코드에 적용되는 규칙: JS/TS 파일과 HTML 안의 <script> */
+const JS_TS: readonly Language[] = ['javascript', 'typescript', 'html'];
 
 export const RULES: readonly Rule[] = [
   {
@@ -118,18 +119,22 @@ execFile('convert', [path.basename(req.query.file), 'out.png']);
 \`\`\`js
 res.send(\`<h1>안녕하세요 \${req.query.name}</h1>\`);
 element.innerHTML = userInput;
+link.href = params.get('next'); // 'javascript:alert(1)' 이면 클릭할 때 실행
 \`\`\`
 
 ## 안전한 코드
 \`\`\`js
 res.send(\`<h1>안녕하세요 \${escapeHtml(req.query.name)}</h1>\`);
 element.textContent = userInput;
+link.href = '/posts/' + encodeURIComponent(id); // 앞부분(경로·스킴)을 고정
 \`\`\`
 
 ## 체크리스트
 - 템플릿 엔진의 자동 이스케이프를 끄지 않는다.
 - \`innerHTML\`, \`dangerouslySetInnerHTML\` 대신 \`textContent\`·JSX 바인딩을 쓴다.
-- HTML을 꼭 넣어야 하면 DOMPurify 등으로 정화한다.`,
+- HTML을 꼭 넣어야 하면 DOMPurify 등으로 정화한다.
+- 링크 주소에 입력을 넣을 때는 \`http:\`·\`https:\` 스킴만 허용한다 (\`javascript:\` 차단).
+- \`onclick="…"\` 속성·\`setAttribute('onclick', …)\` 로 코드를 만들지 말고 \`addEventListener\` 를 쓴다.`,
   },
   {
     code: 'VS-SECRET',
@@ -137,7 +142,7 @@ element.textContent = userInput;
     owasp: 'A07',
     cwe: 'CWE-798',
     severity: 'CRITICAL',
-    languages: ['javascript', 'typescript', 'text'],
+    languages: ['javascript', 'typescript', 'html', 'text'],
     description: '소스코드에 키·비밀번호를 직접 넣으면 저장소 유출만으로 계정과 인프라가 탈취됩니다.',
     guideMd: `## 위험 시나리오
 공개 저장소·빌드 산출물·로그에 남은 키를 봇이 수 분 안에 수집해 악용합니다.

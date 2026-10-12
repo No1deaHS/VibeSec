@@ -1,10 +1,11 @@
 /**
- * 업로드 파일 분류: AST 분석(JS/TS) / 시크릿 패턴만 검사(text) / 제외(skip)
+ * 업로드 파일 분류: AST 분석(JS/TS, HTML 안의 <script>) / 시크릿 패턴만 검사(text) / 제외(skip)
  */
-export type Language = 'javascript' | 'typescript' | 'text';
+export type Language = 'javascript' | 'typescript' | 'html' | 'text';
 
 const JS_EXT = new Set(['.js', '.jsx', '.mjs', '.cjs']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
+const HTML_EXT = new Set(['.html', '.htm']);
 const TEXT_EXT = new Set([
   '.json',
   '.yml',
@@ -51,14 +52,18 @@ export function classifyFile(path: string): FileClass {
   const ext = extname(fileName);
   if (JS_EXT.has(ext)) return { language: 'javascript', skipReason: null };
   if (TS_EXT.has(ext)) return { language: 'typescript', skipReason: null };
+  if (HTML_EXT.has(ext)) return { language: 'html', skipReason: null };
   if (TEXT_EXT.has(ext)) return { language: 'text', skipReason: null };
   return { language: null, skipReason: '지원하지 않는 파일 형식' };
 }
 
 export const isAstLanguage = (language: Language): boolean => language === 'javascript' || language === 'typescript';
 
-/** JSX 구문을 켤지: .ts 에 JSX 를 켜면 `<T>expr` 형 변환을 파싱하지 못한다. */
+/**
+ * JSX 구문을 켤지: .ts 에 JSX 를 켜면 `<T>expr` 형 변환을 파싱하지 못하고,
+ * HTML 안의 <script> 는 일반 JS 라 JSX 가 필요 없다.
+ */
 export function usesJsx(path: string): boolean {
   const ext = extname(path.slice(path.lastIndexOf('/') + 1));
-  return ext !== '.ts' && ext !== '.mts' && ext !== '.cts';
+  return !['.ts', '.mts', '.cts', '.html', '.htm'].includes(ext);
 }

@@ -8,7 +8,7 @@ import { classifyFile } from '../src/scanner/languages.js';
 import { isLikelySecretValue, maskSecrets } from '../src/scanner/secrets.js';
 import { extractContext } from '../src/scanner/snippet.js';
 
-describe('탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5)', () => {
+describe('탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5, HTML 사례 포함)', () => {
   it.each(BENCHMARK_CASES.map((c) => [c.id, c] as const))('%s', (_id, testCase) => {
     expect(detects(testCase)).toBe(testCase.expected === 'vulnerable');
   });
@@ -44,6 +44,59 @@ describe('분석기', () => {
     const result = analyzeSource('broken.js', `const = ;\nconst t = "${token}";`, 'javascript');
     expect(result.parseError).toMatch(/구문 분석 실패/);
     expect(result.findings.map((f) => f.ruleCode)).toEqual(['VS-SECRET']);
+  });
+
+  it('HTML 은 인라인 <script> 만 분석하고 위치는 원본 HTML 줄 번호 기준이다', () => {
+    const html = [
+      '<!doctype html>',
+      '<html><body>',
+      '<div id="post"></div>',
+      '<script type="application/ld+json">{"x": "eval(location.hash)"}</script>',
+      '<script src="app.js"></script>',
+      '<script>',
+      '  const params = new URLSearchParams(location.search);',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: 분석 대상 HTML 속 템플릿 리터럴 원문
+      '  document.getElementById("post").innerHTML = `<img src="${params.get("img")}">`;',
+      '</script>',
+      '<script>let broken = ;</script>',
+      '</body></html>',
+    ].join('\n');
+    const result = analyzeSource('post.html', html, 'html');
+    expect(result.findings).toEqual([
+      expect.objectContaining({ ruleCode: 'VS-XSS', startLine: 8, startCol: 3, confidence: 'HIGH' }),
+    ]);
+    // 구문 오류가 있는 블록은 사유만 남기고, 다른 블록 분석은 계속한다.
+    expect(result.parseError).toMatch(/구문 분석 실패/);
+  });
+
+  it('HTML 이벤트 속성·javascript: URL 도 분석하고, 문자 참조(&quot;)를 풀어도 위치는 원본 기준이다', () => {
+    const html = [
+      '<!-- <button onclick="document.write(location.hash)"> -->',
+      '<div title="a > b" onclick="if (a > b) run()">x</div>',
+      '<button',
+      '  onclick="log(&quot;x&quot;); out.innerHTML = location.hash.slice(1)">미리보기</button>',
+      '<a href="javascript:document.write(location.search)">열기</a>',
+      `<script>const tpl = '<a href="javascript:document.write(location.hash)">';</script>`,
+    ].join('\n');
+    const { findings, parseError } = analyzeSource('preview.html', html, 'html');
+    expect(parseError).toBeNull();
+    expect(findings).toEqual([
+      expect.objectContaining({
+        ruleCode: 'VS-XSS',
+        startLine: 4,
+        startCol: 32,
+        message: expect.stringMatching(/^onclick 속성: /),
+      }),
+      expect.objectContaining({
+        ruleCode: 'VS-XSS',
+        startLine: 5,
+        startCol: 21,
+        message: expect.stringMatching(/^href 의 javascript: URL: /),
+      }),
+    ]);
+    // 속성 코드의 구문 오류는 원본 줄 번호와 속성 이름으로 알려 준다.
+    const broken = analyzeSource('b.html', '<p>\n<button onclick="run(">x</button>', 'html');
+    expect(broken.parseError).toMatch(/^2행 onclick 속성 — 구문 분석 실패/);
   });
 
   it('.ts 파일의 <T> 형 변환을 JSX 로 오인하지 않는다', () => {
@@ -103,6 +156,8 @@ describe('업로드 파일 분류·경로 검증', () => {
     ['.env', 'text'],
     ['config/.env.production', 'text'],
     ['deploy/values.yml', 'text'],
+    ['site/index.html', 'html'],
+    ['legacy/page.htm', 'html'],
   ])('%s → %s', (path, language) => {
     expect(classifyFile(path).language).toBe(language);
   });

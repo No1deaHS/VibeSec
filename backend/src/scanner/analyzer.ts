@@ -1,6 +1,6 @@
 /**
  * 파일 단위 보안 분석기.
- * JS/TS 는 Babel AST + 오염 추적으로 12종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 12종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
  */
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
@@ -348,6 +348,22 @@ const literalValue = (node: t.Node | null | undefined): string | null =>
       ? (node.quasis[0]?.value.cooked ?? '')
       : null;
 
+/** 대입하면 링크·폼 이동 주소가 되는 DOM 속성 (img.src 처럼 스크립트가 실행되지 않는 곳은 제외) */
+const URL_PROPERTIES = new Set(['href', 'action', 'formAction']);
+const URL_ATTRIBUTE_NAMES = new Set(['href', 'action', 'formaction', 'xlink:href']);
+
+/** location.href·document.URL 처럼 현재 페이지 주소 전체 (http(s) 로 시작하므로 javascript: 가 될 수 없다) */
+function isCurrentPageUrl(node: t.Node | null | undefined): boolean {
+  const chain = memberChain(node);
+  if (!chain) return false;
+  const last = chain[chain.length - 1] ?? '';
+  if (chain.length === 2 && chain[0] === 'document') return ['URL', 'documentURI', 'baseURI'].includes(last);
+  const i = chain.indexOf('location');
+  return (
+    i >= 0 && (i === chain.length - 1 || (i === chain.length - 2 && ['href', 'origin', 'pathname'].includes(last)))
+  );
+}
+
 function arrayHasLiteral(node: t.Node | null, value: string): boolean {
   return (
     node?.type === 'ArrayExpression' &&
@@ -509,6 +525,31 @@ class FileAnalyzer {
       }
       return;
     }
+    // el.setAttribute('onclick' | 'srcdoc' | 'href', x), $(el).attr(...)
+    if ((callee.fn === 'setAttribute' || callee.fn === 'attr') && args.length >= 2) {
+      const name = literalValue(arg?.node)?.toLowerCase() ?? '';
+      const value = args[1];
+      if (!value?.node || isStaticValue(value) || isSanitizerCall(value.node)) return;
+      if (/^on[a-z]+$/.test(name) || name === 'srcdoc') {
+        const tainted = this.tainted(value);
+        this.add(
+          'VS-XSS',
+          path.node,
+          tainted ? 'HIGH' : 'MEDIUM',
+          name === 'srcdoc'
+            ? `iframe srcdoc 에 ${tainted ? '사용자 입력' : '동적 값'}으로 만든 HTML 을 넣습니다.`
+            : `${name} 이벤트 속성에 ${tainted ? '사용자 입력' : '동적 값'}으로 만든 코드를 넣습니다. addEventListener 를 사용하세요.`,
+        );
+      } else if (URL_ATTRIBUTE_NAMES.has(name) && this.isScriptableUrl(value)) {
+        this.add(
+          'VS-XSS',
+          path.node,
+          'HIGH',
+          `${name} 속성에 사용자 입력 URL 을 넣어 javascript: URL 로 스크립트가 실행될 수 있습니다.`,
+        );
+      }
+      return;
+    }
     if (callee.fn === 'insertAdjacentHTML') {
       const html = args[1];
       if (html?.node && !isStaticValue(html) && !isSanitizerCall(html.node)) {
@@ -536,7 +577,7 @@ class FileAnalyzer {
     // document.getElementById('x').innerHTML 처럼 체인이 호출로 시작해도 마지막 속성은 확인한다.
     const last = propertyName(left) ?? chain?.[chain.length - 1];
 
-    if (last === 'innerHTML' || last === 'outerHTML') {
+    if (last === 'innerHTML' || last === 'outerHTML' || last === 'srcdoc') {
       if (isStaticValue(right) || isSanitizerCall(right.node)) return;
       const tainted = this.tainted(right);
       this.add(
@@ -563,6 +604,16 @@ class FileAnalyzer {
         node,
         'HIGH',
         'URL 파라미터 값으로 페이지를 이동시켜 외부 사이트로 리다이렉트될 수 있습니다.',
+      );
+      return;
+    }
+    // link.href = x: 'javascript:…' 가 들어가면 클릭할 때 스크립트가 실행된다.
+    if (!isLocation && last && URL_PROPERTIES.has(last) && this.isScriptableUrl(right)) {
+      this.add(
+        'VS-XSS',
+        node,
+        'HIGH',
+        `${last} 에 사용자 입력 URL 을 넣어 javascript: URL 로 스크립트가 실행될 수 있습니다.`,
       );
       return;
     }
@@ -821,6 +872,19 @@ class FileAnalyzer {
     }
   }
 
+  /**
+   * 사용자 입력이 링크 주소의 맨 앞(스킴)을 정할 수 있어 'javascript:…' 가 될 수 있는지.
+   * 'post.html?id=' + id · '/posts/' + id · 'https://…' 처럼 앞부분이 고정이거나, 검증 조건으로 감쌌거나,
+   * location.href 처럼 현재 페이지 주소 전체면 안전하다.
+   */
+  private isScriptableUrl(path: AnyPath): boolean {
+    if (!this.tainted(path) || isCurrentPageUrl(path.node) || isGuardedConditional(path)) return false;
+    const segments = stringSegments(path);
+    if (!segments) return true;
+    const prefix = leadingStatic(segments).trimStart();
+    return !/[/?#:]/.test(prefix) || /^javascript:/i.test(prefix);
+  }
+
   /** '/users/1' 처럼 고정된 같은 사이트 경로로 시작하거나 검증 조건으로 감싼 값인지 (//evil.com 제외) */
   private isSafeRelativePath(path: AnyPath): boolean {
     if (isGuardedConditional(path)) return true;
@@ -1033,18 +1097,24 @@ export function parserOptions(path: string, language: Language, errorRecovery: b
 
 export function analyzeSource(path: string, content: string, language: Language): AnalysisResult {
   const secretFindings = secretTokenFindings(content, language);
+  const secretLines = new Set(secretFindings.map((f) => f.startLine));
+  if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines);
   if (!isAstLanguage(language)) return { findings: dedupe(secretFindings), parseError: null };
 
+  const result = analyzeScript(content, parserOptions(path, language, true), secretLines);
+  return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
+}
+
+/** JS 코드 한 덩어리를 AST 로 분석한다 (실패하면 사유만 돌려줌). */
+function analyzeScript(code: string, options: ParserOptions, secretLines: Set<number>): AnalysisResult {
   let ast: t.File;
   try {
-    ast = parse(content, parserOptions(path, language, true)) as unknown as t.File;
+    ast = parse(code, options) as unknown as t.File;
   } catch (error) {
-    return { findings: dedupe(secretFindings), parseError: `구문 분석 실패: ${(error as Error).message}` };
+    return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
-
   try {
-    const imports = collectImports(ast);
-    const analyzer = new FileAnalyzer(imports, new Set(secretFindings.map((f) => f.startLine)));
+    const analyzer = new FileAnalyzer(collectImports(ast), secretLines);
     traverse(ast, {
       CallExpression: (p) => analyzer.call(p as AnyPath),
       OptionalCallExpression: (p) => analyzer.call(p as AnyPath),
@@ -1056,8 +1126,249 @@ export function analyzeSource(path: string, content: string, language: Language)
       ClassProperty: (p) => analyzer.classProperty(p as AnyPath),
       BinaryExpression: (p) => analyzer.binaryExpression(p as AnyPath),
     });
-    return { findings: dedupe([...secretFindings, ...analyzer.findings]), parseError: null };
+    return { findings: analyzer.findings, parseError: null };
   } catch (error) {
-    return { findings: dedupe(secretFindings), parseError: `AST 분석 실패: ${(error as Error).message}` };
+    return { findings: [], parseError: `AST 분석 실패: ${(error as Error).message}` };
   }
+}
+
+// ── HTML: <script> 블록·이벤트 속성·javascript: URL 분석 ──────────
+
+const SCRIPT_BLOCK = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const JS_SCRIPT_TYPES = new Set([
+  'text/javascript',
+  'application/javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'module',
+]);
+
+/** 분석할 인라인 <script> 블록의 [시작, 끝) 위치. 외부 파일(src)·JSON·템플릿 등 JS 가 아닌 type 은 제외 */
+export function extractScriptBlocks(html: string): Array<{ start: number; end: number }> {
+  const blocks: Array<{ start: number; end: number }> = [];
+  for (const match of html.matchAll(SCRIPT_BLOCK)) {
+    const attrs = match[1] ?? '';
+    const body = match[2] ?? '';
+    if (/\bsrc\s*=/i.test(attrs) || !body.trim()) continue;
+    const type = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs)?.[1]?.toLowerCase();
+    if (type && !JS_SCRIPT_TYPES.has(type)) continue;
+    const start = (match.index ?? 0) + match[0].indexOf('>') + 1;
+    blocks.push({ start, end: start + body.length });
+  }
+  return blocks;
+}
+
+/** 줄바꿈만 남기고 공백으로 지운다 (위치 유지). */
+const blankText = (text: string) => text.replace(/[^\r\n]/g, ' ');
+
+/** 블록 밖의 글자를 공백으로 바꿔 줄·열 위치가 원본 HTML 과 같은 JS 코드를 만든다. */
+function blankOutside(html: string, start: number, end: number): string {
+  return blankText(html.slice(0, start)) + html.slice(start, end) + blankText(html.slice(end));
+}
+
+/** 주석과 <script>·<style> 본문을 지워 마크업의 태그 속성만 찾게 한다 (JS 문자열 속 '<a onclick=…>' 제외). */
+function maskNonMarkup(html: string): string {
+  return html.replace(/<!--[\s\S]*?-->|(<(script|style)\b[^>]*>)[\s\S]*?(?=<\/\2\s*>)/gi, (match, openTag?: string) =>
+    openTag ? openTag + blankText(match.slice(openTag.length)) : blankText(match),
+  );
+}
+
+const URL_ATTRIBUTES = new Set(['href', 'src', 'action', 'formaction', 'xlink:href']);
+const EVENT_ATTRIBUTE = /^on[a-z]+$/;
+
+export interface CodeAttribute {
+  name: string; // 소문자 속성 이름
+  kind: 'handler' | 'url';
+  start: number; // 원본 HTML 에서 값의 [시작, 끝) 위치 (따옴표 제외)
+  end: number;
+}
+
+/** 이벤트 속성(onclick 등)과 URL 속성(href 등)의 값 위치. 값 안의 '>' 도 따옴표 단위로 건너뛴다. */
+export function extractCodeAttributes(html: string): CodeAttribute[] {
+  const masked = maskNonMarkup(html);
+  const tagOpen = /<[a-zA-Z][^\s/>]*/g;
+  const attribute = /[\s/]*([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/y;
+  const found: CodeAttribute[] = [];
+  for (let tag = tagOpen.exec(masked); tag; tag = tagOpen.exec(masked)) {
+    let pos = tag.index + tag[0].length;
+    attribute.lastIndex = pos;
+    for (let m = attribute.exec(masked); m; m = attribute.exec(masked)) {
+      pos = attribute.lastIndex;
+      const name = (m[1] ?? '').toLowerCase();
+      const value = m[2] ?? m[3] ?? m[4];
+      const kind = EVENT_ATTRIBUTE.test(name) ? 'handler' : URL_ATTRIBUTES.has(name) ? 'url' : null;
+      if (value === undefined || !kind) continue;
+      const end = m[4] === undefined ? pos - 1 : pos; // 따옴표로 감싼 값은 닫는 따옴표 앞까지
+      found.push({ name, kind, start: end - value.length, end });
+    }
+    tagOpen.lastIndex = pos; // 속성 값 안의 '<b>' 같은 글자를 태그로 보지 않는다.
+  }
+  return found;
+}
+
+const CHARACTER_REFERENCE = /&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]+));/g;
+const NAMED_REFERENCES: Record<string, string> = {
+  quot: '"',
+  apos: "'",
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  nbsp: '\u00a0',
+  Tab: '\t',
+  NewLine: '\n',
+  colon: ':',
+  semi: ';',
+  comma: ',',
+  period: '.',
+  lpar: '(',
+  rpar: ')',
+  lsqb: '[',
+  rsqb: ']',
+  lcub: '{',
+  rcub: '}',
+  sol: '/',
+  bsol: '\\',
+  equals: '=',
+  plus: '+',
+  excl: '!',
+  grave: '`',
+  dollar: '$',
+  num: '#',
+  percnt: '%',
+  verbar: '|',
+};
+
+function decodeReference(match: RegExpMatchArray): string | null {
+  const [, decimal, hex, named] = match;
+  if (named !== undefined) return NAMED_REFERENCES[named] ?? null;
+  const code = decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex ?? '', 16);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : null;
+}
+
+/** 속성 값의 문자 참조(&quot; 등)를 풀고, 풀린 글자마다 원본 HTML 위치를 기록한다 (마지막 칸은 끝 위치). */
+function decodeAttribute(raw: string, base: number): { text: string; offsets: number[] } {
+  const parts: string[] = [];
+  const offsets: number[] = [];
+  let last = 0;
+  const copy = (from: number, to: number) => {
+    parts.push(raw.slice(from, to));
+    for (let i = from; i < to; i++) offsets.push(base + i);
+  };
+  for (const match of raw.matchAll(CHARACTER_REFERENCE)) {
+    const decoded = decodeReference(match);
+    if (decoded === null) continue;
+    const index = match.index ?? 0;
+    copy(last, index);
+    parts.push(decoded);
+    for (let k = 0; k < decoded.length; k++) offsets.push(base + index);
+    last = index + match[0].length;
+  }
+  copy(last, raw.length);
+  offsets.push(base + raw.length);
+  return { text: parts.join(''), offsets };
+}
+
+/** Babel 과 같은 기준(\r\n·\n·\r·U+2028·U+2029)의 줄 시작 위치 */
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  for (const m of text.matchAll(/\r\n?|[\n\p{Zl}\p{Zp}]/gu)) starts.push((m.index ?? 0) + m[0].length);
+  return starts;
+}
+
+function positionAt(starts: number[], offset: number): { line: number; col: number } {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if ((starts[mid] ?? 0) <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return { line: lo + 1, col: offset - (starts[lo] ?? 0) + 1 };
+}
+
+export interface HtmlCodeSegment {
+  /** 분석할 JavaScript 코드 */
+  code: string;
+  /** 속성이면 'onclick 속성'·'href 의 javascript: URL', <script> 블록이면 null */
+  label: string | null;
+  /** 속성 값이 시작하는 원본 HTML 줄 */
+  line: number;
+  /** 코드 기준 위치를 원본 HTML 기준 위치로 옮긴다. */
+  place: (finding: Finding) => Finding;
+}
+
+/**
+ * HTML 에서 JavaScript 로 분석할 조각: 인라인 <script> 블록, 이벤트 속성 값, javascript: URL 의 코드.
+ * <script> 블록은 블록 밖을 공백으로 지워 위치가 그대로이고, 속성은 문자 참조를 푼 뒤 위치를 다시 계산한다.
+ */
+export function htmlCodeSegments(html: string): HtmlCodeSegment[] {
+  const htmlLines = lineStarts(html);
+  const segments: HtmlCodeSegment[] = extractScriptBlocks(html).map((block) => ({
+    code: blankOutside(html, block.start, block.end),
+    label: null,
+    line: positionAt(htmlLines, block.start).line,
+    place: (finding) => finding,
+  }));
+  for (const attr of extractCodeAttributes(html)) {
+    const { text, offsets } = decodeAttribute(html.slice(attr.start, attr.end), attr.start);
+    let codeStart = 0;
+    let label = `${attr.name} 속성`;
+    if (attr.kind === 'url') {
+      const scheme = /^\s*javascript:/i.exec(text);
+      if (!scheme) continue;
+      codeStart = scheme[0].length;
+      label = `${attr.name} 의 javascript: URL`;
+    }
+    const code = text.slice(codeStart);
+    if (!code.trim()) continue;
+    const codeLines = lineStarts(code);
+    const toHtml = (line: number, col: number | null) => {
+      const local = Math.min((codeLines[line - 1] ?? 0) + (col ?? 1) - 1, code.length);
+      return positionAt(htmlLines, offsets[codeStart + local] ?? attr.end);
+    };
+    segments.push({
+      code,
+      label,
+      line: positionAt(htmlLines, attr.start).line,
+      place: (finding) => {
+        const start = toHtml(finding.startLine, finding.startCol);
+        const end = toHtml(finding.endLine, finding.endCol);
+        return {
+          ...finding,
+          startLine: start.line,
+          startCol: start.col,
+          endLine: end.line,
+          endCol: end.col,
+          message: `${label}: ${finding.message}`,
+        };
+      },
+    });
+  }
+  return segments;
+}
+
+/**
+ * HTML 은 코드 조각마다 따로 분석한다(한 조각의 구문 오류가 다른 조각 분석을 막지 않게).
+ * 탐지 위치(줄·열)는 원본 HTML 기준이다.
+ */
+function analyzeHtml(path: string, html: string, secretFindings: Finding[], secretLines: Set<number>): AnalysisResult {
+  const findings = [...secretFindings];
+  const errors: string[] = [];
+  const options = parserOptions(path, 'html', true);
+  for (const segment of htmlCodeSegments(html)) {
+    if (segment.label === null) {
+      const result = analyzeScript(segment.code, options, secretLines);
+      findings.push(...result.findings);
+      if (result.parseError) errors.push(result.parseError);
+      continue;
+    }
+    // 속성 코드의 줄 번호는 원본과 달라 시크릿 중복 확인은 위치를 옮긴 뒤에 한다.
+    const result = analyzeScript(segment.code, options, new Set());
+    for (const finding of result.findings.map(segment.place)) {
+      if (finding.ruleCode === 'VS-SECRET' && secretLines.has(finding.startLine)) continue;
+      findings.push(finding);
+    }
+    if (result.parseError) errors.push(`${segment.line}행 ${segment.label} — ${result.parseError}`);
+  }
+  return { findings: dedupe(findings), parseError: errors.length ? errors.join(' / ').slice(0, 500) : null };
 }
