@@ -28,7 +28,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
 | `backend/src/routes` | REST API 15개 (+ `/health`) |
-| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5 = 120건) |
+| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5 + HTML·DOM XSS 12 = 132건) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -125,7 +125,9 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | VS-REDIRECT | Open Redirect | A01 | CWE-601 | MEDIUM |
 | VS-EVAL | eval 등 동적 코드 실행 | A03 | CWE-95 | HIGH |
 
-분석 대상: JS/TS(`.js .jsx .mjs .cjs .ts .tsx`)는 AST 분석, 설정 파일(`.env .json .yml .py …`)은 하드코딩 시크릿만 검사합니다.
+분석 대상: JS/TS(`.js .jsx .mjs .cjs .ts .tsx`)와 HTML(`.html .htm` 의 `<script>`·이벤트 속성·`javascript:` URL)은 AST 분석, 설정 파일(`.env .json .yml .py …`)은 하드코딩 시크릿만 검사합니다.
+
+> HTML 은 인라인 `<script>` 블록, `onclick="…"` 같은 이벤트 속성, `href="javascript:…"` URL 의 코드를 JavaScript 로 분석하고, 줄·열은 원본 HTML 기준으로 표시합니다(`&quot;` 같은 문자 참조를 풀어도 위치 유지). `src=` 로 불러오는 외부 스크립트는 그 파일을 함께 올리면 따로 분석됩니다. JS 에서 `a.href`·`setAttribute('href' | 'onclick' | 'srcdoc', …)` 에 사용자 입력을 넣어 `javascript:` URL 이 될 수 있는 경우도 VS-XSS 로 탐지합니다. Vue·Angular 템플릿 문법(`@click`, `(click)`)은 분석하지 않습니다.
 
 **2단계 판정**: AST 규칙이 후보를 넓게 찾고 → AI 가 실제 취약 여부(`CONFIRMED`/`REJECTED`)와 수정 코드를 JSON 으로 돌려줍니다. 응답은 스키마(zod)와 구문 분석(Babel)으로 검증하고, 실패하면 이유를 알려 1회 재요청, 그래도 실패하면 AST 결과만 저장(`UNVERIFIED`)합니다. AI 에는 시크릿을 마스킹한 후보 구간과 주변 문맥만 보냅니다.
 
@@ -142,7 +144,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
 
-현재 벤치마크 결과: 12종 · 120건 · Precision 100% · Recall 100%.
+현재 벤치마크 결과: 12종 · 132건 · Precision 100% · Recall 100%.
 > ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 신뢰할 수 있는 정확도를 위해서는 팀이 별도로 작성한 검증 세트나 공개 취약 프로젝트(예: OWASP NodeGoat, Juice Shop)로 다시 측정해야 합니다.
 
 ---
@@ -156,7 +158,7 @@ npm run benchmark   # 탐지 정확도 표
 npm run lint && npm run typecheck
 ```
 
-- `test/scanner.test.ts`: 벤치마크 120건, 위치 계산, 시크릿 마스킹, 경로 검증, 점수
+- `test/scanner.test.ts`: 벤치마크 132건, 위치 계산(HTML 속성 포함), 시크릿 마스킹, 경로 검증, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표, 권한(404)·검증·413·429
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업

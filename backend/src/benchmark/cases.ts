@@ -1,5 +1,7 @@
 /**
- * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스.
+ * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스
+ * + 실제 프로젝트에서 놓쳤던 HTML 인라인 스크립트 XSS 사례 (취약 2 + 안전 2)
+ * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4) = 132 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -335,6 +337,149 @@ app.get('/hello', (req, res) => {
 app.get('/profile', (req, res) => {
   res.render('profile', { name: req.query.name });
 });`,
+  ),
+
+  // 실제 프로젝트에서 놓쳤던 사례: HTML 인라인 <script> 의 속성 값 탈출 XSS (HTML 지원 회귀 테스트)
+  v(
+    'VS-XSS',
+    6,
+    'site/post.html',
+    `
+<article id="post"></article>
+<script type="module">
+  const snap = await getDoc(doc(db, "posts", postId));
+  const post = snap.data();
+  document.getElementById("post").innerHTML = \`
+    <h2>\${post.title}</h2>
+    <img src="\${post.imageUrl}" alt="첨부 이미지">\`;
+</script>`,
+  ),
+  v(
+    'VS-XSS',
+    7,
+    'site/index.html',
+    `
+<ul id="notices"></ul>
+<script>
+  function renderNotices(notices) {
+    document.getElementById("notices").innerHTML = notices
+      .map((n) => \`<li><a href="post.html?id=\${n.id}">\${n.title}</a></li>\`)
+      .join("");
+  }
+</script>`,
+  ),
+  s(
+    'VS-XSS',
+    6,
+    'site/post.html',
+    `
+<article><h2 id="title"></h2><img id="image" alt="첨부 이미지"></article>
+<script type="module">
+  const post = (await getDoc(doc(db, "posts", postId))).data();
+  document.getElementById("title").textContent = post.title;
+  const url = new URL(post.imageUrl, location.href);
+  if (url.protocol === "https:") document.getElementById("image").src = url.href;
+</script>`,
+  ),
+  s(
+    'VS-XSS',
+    7,
+    'site/index.html',
+    `
+<script type="application/ld+json">{ "name": "공지", "description": "el.innerHTML = location.hash" }</script>
+<script src="js/board.js"></script>
+<div id="app"></div>
+<script>
+  document.getElementById("app").innerHTML = "<p>불러오는 중…</p>";
+</script>`,
+  ),
+  // HTML 이벤트 속성·javascript: URL 과, JS 에서 링크 주소·이벤트 속성에 값을 넣는 경우
+  v(
+    'VS-XSS',
+    8,
+    'site/preview.html',
+    `
+<div id="preview"></div>
+<button type="button"
+  onclick="track(&quot;preview&quot;); document.getElementById(&quot;preview&quot;).innerHTML = decodeURIComponent(location.hash.slice(1))">
+  미리보기
+</button>`,
+  ),
+  v(
+    'VS-XSS',
+    9,
+    'site/share.html',
+    `
+<nav>
+  <a href="javascript:document.write(location.search.slice(1))">공유 미리보기</a>
+</nav>`,
+  ),
+  v(
+    'VS-XSS',
+    10,
+    'site/login.html',
+    `
+<a id="back">이전 페이지로</a>
+<script>
+  const next = new URLSearchParams(location.search).get("next");
+  document.getElementById("back").href = next;
+</script>`,
+  ),
+  v(
+    'VS-XSS',
+    11,
+    'web/board.js',
+    `
+export function renderRow(btn, params) {
+  const postId = params.get("id");
+  btn.setAttribute("onclick", "openPost('" + postId + "')");
+}`,
+  ),
+  s(
+    'VS-XSS',
+    8,
+    'site/menu.html',
+    `
+<!-- <button onclick="document.write(location.hash)">예전 버튼</button> -->
+<a href="javascript:void(0)" onclick="toggleMenu(); return false;">메뉴</a>
+<img src="logo.png" onerror="this.src='fallback.png'" alt="">
+<form action="/search" onsubmit="return validate(this)"><input name="q"></form>
+<div title="a > b" onclick="if (count > 0) refresh()">새로고침</div>`,
+  ),
+  s(
+    'VS-XSS',
+    9,
+    'site/help.html',
+    `
+<a href="javascript:history.back()">뒤로</a>
+<script>
+  const sample = '<a href="javascript:document.write(location.hash)">예시</a>';
+  document.getElementById("code").textContent = sample;
+</script>`,
+  ),
+  s(
+    'VS-XSS',
+    10,
+    'site/list.html',
+    `
+<script>
+  const params = new URLSearchParams(location.search);
+  document.getElementById("post").href = "post.html?id=" + params.get("id");
+  document.getElementById("share").href = location.href;
+  const page = Number(params.get("page"));
+  document.getElementById("next").href = "?page=" + (page + 1);
+</script>`,
+  ),
+  s(
+    'VS-XSS',
+    11,
+    'web/board.js',
+    `
+export function renderRow(btn, link, params) {
+  btn.setAttribute("onclick", "openMenu()");
+  btn.addEventListener("click", () => openPost(params.get("id")));
+  link.setAttribute("href", "/posts/" + encodeURIComponent(params.get("id")));
+}`,
   ),
 
   // ── VS-SECRET ────────────────────────────────────────────

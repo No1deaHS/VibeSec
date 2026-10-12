@@ -5,6 +5,7 @@
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
+import { BENCHMARK_CASES } from '../src/benchmark/cases.js';
 import type { Config } from '../src/config.js';
 import type { Db } from '../src/db/pool.js';
 import { AiVerifier } from '../src/pipeline/ai-verifier.js';
@@ -360,7 +361,7 @@ describe('코드 업로드 → 보안 스캔 → 결과 조회', () => {
 
   it('지표: 탐지 정확도와 채택률을 계산한다', async () => {
     const metrics = (await app.inject({ method: 'GET', url: '/api/v1/metrics', headers: auth(owner) })).json().data;
-    expect(metrics.detection).toMatchObject({ rulesCovered: 12, cases: 120 });
+    expect(metrics.detection).toMatchObject({ rulesCovered: 12, cases: BENCHMARK_CASES.length });
     expect(metrics.detection.precision).toBeGreaterThanOrEqual(0.8);
     expect(metrics.detection.recall).toBeGreaterThanOrEqual(0.8);
     // 유효 추천: SQLI, EVAL, SECRET → 그중 1건 채택

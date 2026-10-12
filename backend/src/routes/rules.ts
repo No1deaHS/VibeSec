@@ -38,7 +38,7 @@ export const ruleRoutes: FastifyPluginAsync = async (app) => {
           additionalProperties: false,
           properties: {
             owasp: { type: 'string', pattern: '^A(0[1-9]|10)$' },
-            language: { type: 'string', enum: ['javascript', 'typescript', 'text'] },
+            language: { type: 'string', enum: ['javascript', 'typescript', 'html', 'text'] },
           },
         },
         response: {
