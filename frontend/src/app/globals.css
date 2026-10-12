@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+/*
+ * 디자인 토큰 (라이트/다크).
+ * 심각도 색은 단일 색상(빨강) 서수 램프: LOW → CRITICAL 로 갈수록 강조된다.
+ * 대비·단조성은 dataviz 검증 스크립트(--ordinal)로 라이트·다크 각각 통과 확인.
+ * 색만으로 의미를 전달하지 않도록 항상 텍스트 라벨과 함께 쓴다.
+ */
+:root {
+  --surface: #fcfcfb;
+  --plane: #f6f6f3;
+  --ink: #0b0b0b;
+  --ink-2: #52514e;
+  --muted: #6f6d68;
+  --line: #e1e0d9;
+  --border: rgba(11, 11, 11, 0.1);
+  --accent: #256abf;
+  --accent-ink: #ffffff;
+  --sev-critical: #7d1a16;
+  --sev-high: #b8322b;
+  --sev-medium: #de5f55;
+  --sev-low: #eb9a92;
+  --hl: rgba(222, 95, 85, 0.1);
+  --hl-active: rgba(222, 95, 85, 0.26);
+  --diff-add: rgba(12, 163, 12, 0.14);
+  --diff-del: rgba(208, 59, 59, 0.14);
+  --good: #006300;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #1a1a19;
+    --plane: #0d0d0d;
+    --ink: #ffffff;
+    --ink-2: #c3c2b7;
+    --muted: #9a9890;
+    --line: #2c2c2a;
+    --border: rgba(255, 255, 255, 0.1);
+    --accent: #5598e7;
+    --accent-ink: #0d0d0d;
+    --sev-critical: #ffb4a9;
+    --sev-high: #ec7466;
+    --sev-medium: #c4423a;
+    --sev-low: #8f2a24;
+    --hl: rgba(236, 116, 102, 0.12);
+    --hl-active: rgba(236, 116, 102, 0.3);
+    --diff-add: rgba(12, 163, 12, 0.2);
+    --diff-del: rgba(236, 116, 102, 0.2);
+    --good: #0ca30c;
+  }
+}
+
+@theme inline {
+  --color-surface: var(--surface);
+  --color-plane: var(--plane);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-sev-critical: var(--sev-critical);
+  --color-sev-high: var(--sev-high);
+  --color-sev-medium: var(--sev-medium);
+  --color-sev-low: var(--sev-low);
+  --color-good: var(--good);
+  --font-sans:
+    var(--font-geist-sans), "Pretendard", "Apple SD Gothic Neo",
+    "Malgun Gothic", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "D2Coding", monospace;
+}
+
+body {
+  background: var(--plane);
+  color: var(--ink);
+  font-family: var(--font-sans);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}

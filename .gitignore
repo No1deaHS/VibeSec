@@ -1,0 +1,28 @@
+node_modules/
+dist/
+.next/
+out/
+coverage/
+*.log
+.DS_Store
+
+# 시크릿: 실제 값은 로컬 .env 와 GitHub Secrets 에만 둔다.
+.env
+.env.*
+!.env.example
+
+# 도구 산출물
+strix_runs/
+*.tsbuildinfo
+next-env.d.ts
+# Playwright CLI output (may contain credentials)
+.playwright-cli/
+
+# 개인 도구·에디터 설정 (팀 저장소에 올리지 않음)
+/.agents/
+/.claude/
+/notion-design/
+/Modelfile
+/skills-lock.json
+/claude.md
+/CLAUDE.md

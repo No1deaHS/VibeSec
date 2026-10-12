@@ -1,0 +1,382 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import { SeverityBadge, SeverityBar } from "@/components/Severity";
+import { Button, Card, ErrorBox, Loading, PageHeader } from "@/components/ui";
+import { ApiError } from "@/lib/api";
+import { RequireAuth, useApi } from "@/lib/auth";
+import {
+  formatDate,
+  STAGES,
+  STATUS_LABEL,
+  scoreGrade,
+  VERDICT_LABEL,
+} from "@/lib/format";
+import {
+  type PageMeta,
+  type Scan,
+  type ScanFile,
+  SEVERITIES,
+  type Severity,
+  type VulnerabilityItem,
+} from "@/lib/types";
+
+const OWASP_OPTIONS = [
+  ["A01", "A01 접근 통제 실패"],
+  ["A02", "A02 암호화 실패"],
+  ["A03", "A03 인젝션"],
+  ["A05", "A05 보안 설정 오류"],
+  ["A07", "A07 인증 실패"],
+  ["A08", "A08 무결성 실패"],
+  ["A10", "A10 SSRF"],
+] as const;
+
+function Progress({ scan }: { scan: Scan }) {
+  const current = STAGES.findIndex((s) => s.key === scan.stage);
+  return (
+    <Card className="p-6">
+      <p className="font-medium">
+        {scan.status === "QUEUED"
+          ? "분석 대기 중입니다"
+          : "코드를 분석하고 있습니다"}
+      </p>
+      {scan.errorMessage ? (
+        <p className="mt-1 text-sm text-ink-2">{scan.errorMessage}</p>
+      ) : null}
+      <ol className="mt-4 flex flex-wrap gap-2 text-sm">
+        {STAGES.map((stage, index) => {
+          const state =
+            scan.status === "QUEUED"
+              ? "todo"
+              : index < current
+                ? "done"
+                : index === current
+                  ? "active"
+                  : "todo";
+          return (
+            <li
+              key={stage.key}
+              className={`rounded-md border px-3 py-1.5 ${state === "active" ? "border-accent font-medium text-ink" : "border-line text-ink-2"}`}
+            >
+              {state === "done" ? "✓ " : state === "active" ? "● " : "○ "}
+              {stage.label}
+            </li>
+          );
+        })}
+      </ol>
+      <p className="mt-3 text-xs text-muted">
+        결과가 준비되면 자동으로 표시됩니다.
+      </p>
+    </Card>
+  );
+}
+
+function ScoreCard({ scan }: { scan: Scan }) {
+  const score = scan.score ?? 0;
+  return (
+    <Card className="p-5">
+      <p className="text-sm text-ink-2">보안 점수</p>
+      <p className="mt-1">
+        <span className="text-5xl font-semibold tabular tracking-tight">
+          {scan.score ?? "-"}
+        </span>
+        <span className="ml-1 text-ink-2">/ 100</span>
+        <span className="ml-3 text-sm font-medium text-ink-2">
+          {scoreGrade(scan.score)}
+        </span>
+      </p>
+      <div className="mt-3 h-1.5 rounded-full bg-line" aria-hidden>
+        <div
+          className="h-full rounded-full bg-accent"
+          style={{ width: `${score}%` }}
+        />
+      </div>
+      <p className="mt-3 text-xs text-muted">
+        100 − (치명×10 + 높음×5 + 보통×2 + 낮음×0.5) · AI 오탐 판정·오탐 신고
+        제외
+      </p>
+    </Card>
+  );
+}
+
+function ScanResult({ scan }: { scan: Scan }) {
+  const api = useApi();
+  const [files, setFiles] = useState<ScanFile[]>([]);
+  const [items, setItems] = useState<VulnerabilityItem[] | null>(null);
+  const [meta, setMeta] = useState<PageMeta | null>(null);
+  const [severities, setSeverities] = useState<Severity[]>([]);
+  const [owasp, setOwasp] = useState("");
+  const [path, setPath] = useState("");
+  const [includeRejected, setIncludeRejected] = useState(false);
+  const [page, setPage] = useState(1);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api<ScanFile[]>(`/scans/${scan.id}/files`)
+      .then((r) => setFiles(r.data))
+      .catch(() => undefined);
+  }, [api, scan.id]);
+
+  useEffect(() => {
+    const query = new URLSearchParams({ page: String(page), size: "50" });
+    if (severities.length) query.set("severity", severities.join(","));
+    if (owasp) query.set("owasp", owasp);
+    if (path) query.set("path", path);
+    if (includeRejected) query.set("includeRejected", "true");
+    const controller = new AbortController();
+    api<VulnerabilityItem[]>(`/scans/${scan.id}/vulnerabilities?${query}`, {
+      signal: controller.signal,
+    })
+      .then((r) => {
+        setItems(r.data);
+        setMeta(r.meta ?? null);
+        setError(null);
+      })
+      .catch((e) => {
+        if (e instanceof ApiError) setError(e.message);
+      });
+    return () => controller.abort();
+  }, [api, scan.id, severities, owasp, path, includeRejected, page]);
+
+  const toggleSeverity = (s: Severity) => {
+    setPage(1);
+    setSeverities((prev) =>
+      prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s],
+    );
+  };
+
+  return (
+    <>
+      <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+        <ScoreCard scan={scan} />
+        <Card className="p-5">
+          <p className="mb-6 text-sm text-ink-2">심각도별 미해결 취약점</p>
+          <SeverityBar counts={scan.counts} />
+        </Card>
+      </div>
+
+      <div className="mt-6 grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+        <Card className="h-fit p-3">
+          <p className="px-2 pb-2 text-sm font-medium">파일 {files.length}개</p>
+          <ul className="max-h-[520px] space-y-0.5 overflow-auto text-sm">
+            <li>
+              <button
+                type="button"
+                onClick={() => {
+                  setPath("");
+                  setPage(1);
+                }}
+                className={`w-full rounded px-2 py-1 text-left ${path === "" ? "bg-plane font-medium" : "text-ink-2 hover:bg-plane"}`}
+              >
+                전체
+              </button>
+            </li>
+            {files.map((file) => (
+              <li key={file.id}>
+                <button
+                  type="button"
+                  disabled={file.status === "SKIPPED"}
+                  title={file.skipReason ?? file.path}
+                  onClick={() => {
+                    setPath(file.path);
+                    setPage(1);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left font-mono text-xs ${path === file.path ? "bg-plane font-semibold text-ink" : "text-ink-2 hover:bg-plane"} disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent`}
+                >
+                  <span className="truncate">{file.path}</span>
+                  <span className="shrink-0 tabular">
+                    {file.status === "SKIPPED"
+                      ? "제외"
+                      : file.vulnerabilityCount}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Card>
+
+        <div>
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+            {SEVERITIES.map((s) => (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={severities.includes(s)}
+                onClick={() => toggleSeverity(s)}
+                className={`rounded-md border px-2.5 py-1 ${severities.includes(s) ? "border-accent bg-surface font-medium" : "border-line bg-surface text-ink-2"}`}
+              >
+                <SeverityBadge severity={s} />
+              </button>
+            ))}
+            <select
+              aria-label="OWASP 분류"
+              value={owasp}
+              onChange={(e) => {
+                setOwasp(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-md border border-line bg-surface px-2 py-1 text-ink"
+            >
+              <option value="">OWASP 전체</option>
+              {OWASP_OPTIONS.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <label className="ml-auto inline-flex items-center gap-1.5 text-ink-2">
+              <input
+                type="checkbox"
+                checked={includeRejected}
+                onChange={(e) => {
+                  setIncludeRejected(e.target.checked);
+                  setPage(1);
+                }}
+              />
+              AI 오탐 판정 포함
+            </label>
+          </div>
+
+          <ErrorBox message={error} />
+          <Card className="overflow-hidden">
+            {!items ? (
+              <Loading />
+            ) : items.length === 0 ? (
+              <p className="py-12 text-center text-sm text-ink-2">
+                조건에 맞는 취약점이 없습니다.
+              </p>
+            ) : (
+              <ul>
+                {items.map((v) => (
+                  <li key={v.id} className="border-b border-line last:border-0">
+                    <Link
+                      href={`/vulnerabilities/${v.id}`}
+                      className="block px-4 py-3 hover:bg-plane"
+                    >
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <SeverityBadge severity={v.severity} />
+                        <span className="font-medium">{v.ruleName}</span>
+                        <span className="text-xs text-muted">
+                          {v.ruleCode} · OWASP {v.owasp} · {v.cwe}
+                        </span>
+                        <span className="ml-auto text-xs text-ink-2">
+                          {VERDICT_LABEL[v.aiVerdict]}
+                          {v.status === "FALSE_POSITIVE"
+                            ? " · 오탐 신고됨"
+                            : ""}
+                          {v.adoption === "ACCEPTED" ? " · 추천 채택" : ""}
+                        </span>
+                      </div>
+                      <p className="mt-1 font-mono text-xs text-ink-2">
+                        {v.filePath}:{v.startLine}
+                      </p>
+                      <p className="mt-1 text-sm text-ink-2">{v.message}</p>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+          {meta && meta.total > meta.size ? (
+            <div className="mt-3 flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+              >
+                이전
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={page * meta.size >= meta.total}
+                onClick={() => setPage((p) => p + 1)}
+              >
+                다음
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ScanDetail({ scanId }: { scanId: string }) {
+  const api = useApi();
+  const router = useRouter();
+  const [scan, setScan] = useState<Scan | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // QUEUED/RUNNING 동안 상태를 폴링한다 (202 + Location 비동기 규격)
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const { data } = await api<Scan>(`/scans/${scanId}`);
+        if (cancelled) return;
+        setScan(data);
+        if (data.status === "QUEUED" || data.status === "RUNNING")
+          timer = setTimeout(load, 1500);
+      } catch (e) {
+        if (!cancelled && e instanceof ApiError) setError(e.message);
+      }
+    };
+    load();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [api, scanId]);
+
+  async function onDelete() {
+    if (!window.confirm("이 스캔과 업로드한 코드를 삭제할까요?")) return;
+    try {
+      await api(`/scans/${scanId}`, { method: "DELETE" });
+      router.push("/scans");
+    } catch (e) {
+      if (e instanceof ApiError) setError(e.message);
+    }
+  }
+
+  if (error && !scan) return <ErrorBox message={error} />;
+  if (!scan) return <Loading />;
+
+  return (
+    <>
+      <PageHeader
+        title={scan.name}
+        description={`${STATUS_LABEL[scan.status]} · 파일 ${scan.fileCount}개 · 요청 ${formatDate(scan.queuedAt)}${scan.finishedAt ? ` · 완료 ${formatDate(scan.finishedAt)}` : ""}`}
+        actions={
+          <Button variant="danger" onClick={onDelete}>
+            삭제
+          </Button>
+        }
+      />
+      <ErrorBox message={error} />
+      {scan.status === "COMPLETED" ? (
+        <ScanResult scan={scan} />
+      ) : scan.status === "FAILED" ? (
+        <Card className="p-6">
+          <p className="font-medium">분석에 실패했습니다</p>
+          <p className="mt-1 text-sm text-ink-2">
+            {scan.errorMessage ?? "알 수 없는 오류"}
+          </p>
+        </Card>
+      ) : (
+        <Progress scan={scan} />
+      )}
+    </>
+  );
+}
+
+export default function ScanPage() {
+  const { scanId } = useParams<{ scanId: string }>();
+  return (
+    <RequireAuth>
+      <ScanDetail scanId={scanId} />
+    </RequireAuth>
+  );
+}

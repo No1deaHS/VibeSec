@@ -1,0 +1,1212 @@
+/**
+ * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스.
+ * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
+ * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
+ * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
+ */
+import type { RuleCode } from '../scanner/rules.js';
+
+export interface BenchmarkCase {
+  id: string;
+  rule: RuleCode;
+  expected: 'vulnerable' | 'safe';
+  path: string;
+  code: string;
+}
+
+// 형식만 맞춘 가짜 토큰 (실제 키 아님)
+const FAKE_GITHUB_TOKEN = ['gh', 'p_', 'R7kq2VxW9mN4pL8sT3yB6cF1dH5jK0aZ2eG4'].join('');
+const FAKE_AWS_KEY_ID = ['AK', 'IA', 'Z7Q4XWERT2PLMN8B'].join('');
+const FAKE_STRIPE_KEY = ['sk', '_live_', '4eC39HqLyjWDarjtT1zdp7dc'].join('');
+const FAKE_DB_PASSWORD = ['S3cr', 'etPass99'].join('');
+
+const v = (rule: RuleCode, n: number, path: string, code: string): BenchmarkCase => ({
+  id: `${rule}-V${n}`,
+  rule,
+  expected: 'vulnerable',
+  path,
+  code,
+});
+const s = (rule: RuleCode, n: number, path: string, code: string): BenchmarkCase => ({
+  id: `${rule}-S${n}`,
+  rule,
+  expected: 'safe',
+  path,
+  code,
+});
+
+export const BENCHMARK_CASES: readonly BenchmarkCase[] = [
+  // ── VS-SQLI ──────────────────────────────────────────────
+  v(
+    'VS-SQLI',
+    1,
+    'routes/users.js',
+    `
+app.get('/users', async (req, res) => {
+  const rows = await pool.query("SELECT * FROM users WHERE name = '" + req.query.name + "'");
+  res.json(rows.rows);
+});`,
+  ),
+  v(
+    'VS-SQLI',
+    2,
+    'routes/orders.js',
+    `
+router.get('/orders/:id', async (req, res) => {
+  const result = await db.query(\`SELECT * FROM orders WHERE id = \${req.params.id}\`);
+  res.json(result.rows);
+});`,
+  ),
+  v(
+    'VS-SQLI',
+    3,
+    'routes/products.js',
+    `
+router.get('/products', async (req, res) => {
+  let sql = 'SELECT * FROM products WHERE 1=1';
+  if (req.query.category) {
+    sql += " AND category = '" + req.query.category + "'";
+  }
+  const [rows] = await connection.execute(sql);
+  res.json(rows);
+});`,
+  ),
+  v(
+    'VS-SQLI',
+    4,
+    'api/login.ts',
+    `
+export async function login(req: Request, res: Response) {
+  const users = await prisma.$queryRawUnsafe(\`SELECT * FROM "User" WHERE email = '\${req.body.email}'\`);
+  res.json(users);
+}`,
+  ),
+  v(
+    'VS-SQLI',
+    5,
+    'api/posts.ts',
+    `
+export async function listPosts(req: Request, res: Response) {
+  const { sort } = req.query;
+  const rows = await db.query(\`SELECT id, title FROM posts ORDER BY \${sort}\`);
+  res.json(rows);
+}`,
+  ),
+  s(
+    'VS-SQLI',
+    1,
+    'routes/users.js',
+    `
+app.get('/users', async (req, res) => {
+  const rows = await pool.query('SELECT * FROM users WHERE name = $1', [req.query.name]);
+  res.json(rows.rows);
+});`,
+  ),
+  s(
+    'VS-SQLI',
+    2,
+    'routes/orders.js',
+    `
+router.get('/orders/:id', async (req, res) => {
+  const [rows] = await connection.execute('SELECT * FROM orders WHERE id = ? AND owner = ?', [req.params.id, req.user.id]);
+  res.json(rows);
+});`,
+  ),
+  s(
+    'VS-SQLI',
+    3,
+    'api/login.ts',
+    `
+export async function login(req: Request) {
+  const email = req.body.email;
+  return prisma.$queryRaw\`SELECT * FROM "User" WHERE email = \${email}\`;
+}`,
+  ),
+  s(
+    'VS-SQLI',
+    4,
+    'db/repo.js',
+    `
+const TABLE = 'users';
+async function findUser(id) {
+  return db.query(\`SELECT * FROM \${TABLE} WHERE id = $1\`, [id]);
+}`,
+  ),
+  s(
+    'VS-SQLI',
+    5,
+    'routes/logs.js',
+    `
+router.get('/logs', async (req, res) => {
+  const limit = parseInt(req.query.limit, 10) || 50;
+  const rows = await db.query(\`SELECT * FROM logs ORDER BY created_at DESC LIMIT \${limit}\`);
+  res.json(rows);
+});`,
+  ),
+
+  // ── VS-CMDI ──────────────────────────────────────────────
+  v(
+    'VS-CMDI',
+    1,
+    'routes/ping.js',
+    `
+const { exec } = require('child_process');
+app.get('/ping', (req, res) => {
+  exec('ping -c 1 ' + req.query.host, (err, stdout) => res.send(stdout));
+});`,
+  ),
+  v(
+    'VS-CMDI',
+    2,
+    'routes/git.js',
+    `
+import * as child_process from 'node:child_process';
+export function log(req, res) {
+  const out = child_process.execSync(\`git log --oneline \${req.body.branch}\`);
+  res.send(out.toString());
+}`,
+  ),
+  v(
+    'VS-CMDI',
+    3,
+    'routes/run.js',
+    `
+const { spawn } = require('child_process');
+app.post('/run', (req, res) => {
+  const proc = spawn('sh', ['-c', req.body.cmd]);
+  proc.stdout.pipe(res);
+});`,
+  ),
+  v(
+    'VS-CMDI',
+    4,
+    'routes/tool.js',
+    `
+const { spawn } = require('child_process');
+app.get('/version', (req, res) => {
+  const proc = spawn(req.query.tool, ['--version']);
+  proc.stdout.pipe(res);
+});`,
+  ),
+  v(
+    'VS-CMDI',
+    5,
+    'scripts/cleanup.js',
+    `
+const shell = require('shelljs');
+app.delete('/cache/:dir', (req, res) => {
+  shell.exec('rm -rf /tmp/cache/' + req.params.dir);
+  res.sendStatus(204);
+});`,
+  ),
+  s(
+    'VS-CMDI',
+    1,
+    'routes/ping.js',
+    `
+const { execFile } = require('child_process');
+app.get('/ping', (req, res) => {
+  execFile('ping', ['-c', '1', req.query.host], (err, stdout) => res.send(stdout));
+});`,
+  ),
+  s(
+    'VS-CMDI',
+    2,
+    'scripts/status.js',
+    `
+const { exec } = require('child_process');
+exec('git status --short', (err, stdout) => console.log(stdout));`,
+  ),
+  s(
+    'VS-CMDI',
+    3,
+    'scripts/list.js',
+    `
+const { spawn } = require('child_process');
+function list(dir) {
+  return spawn('ls', ['-la', dir], { shell: false });
+}`,
+  ),
+  s(
+    'VS-CMDI',
+    4,
+    'routes/page.js',
+    `
+app.get('/items', (req, res) => {
+  const match = /(\\d+)/.exec(req.query.page);
+  res.json({ page: match ? Number(match[1]) : 1 });
+});`,
+  ),
+  s(
+    'VS-CMDI',
+    5,
+    'scripts/build.js',
+    `
+const { execSync } = require('child_process');
+const SCRIPT_NAME = 'build';
+execSync(\`npm run \${SCRIPT_NAME}\`, { stdio: 'inherit' });`,
+  ),
+
+  // ── VS-XSS ───────────────────────────────────────────────
+  v(
+    'VS-XSS',
+    1,
+    'routes/hello.js',
+    `
+app.get('/hello', (req, res) => {
+  res.send('<p>Hello ' + req.query.name + '</p>');
+});`,
+  ),
+  v(
+    'VS-XSS',
+    2,
+    'routes/comments.js',
+    `
+app.post('/preview', (req, res) => {
+  res.status(200).send(\`<div class="comment">\${req.body.comment}</div>\`);
+});`,
+  ),
+  v(
+    'VS-XSS',
+    3,
+    'public/message.js',
+    `
+const params = new URLSearchParams(window.location.search);
+document.getElementById('msg').innerHTML = params.get('msg');`,
+  ),
+  v(
+    'VS-XSS',
+    4,
+    'components/Bio.jsx',
+    `
+export function Bio({ html }) {
+  return <div className="bio" dangerouslySetInnerHTML={{ __html: html }} />;
+}`,
+  ),
+  v(
+    'VS-XSS',
+    5,
+    'public/tracker.js',
+    `
+document.write('<img src="/pixel?ref=' + location.hash.slice(1) + '">');`,
+  ),
+  s(
+    'VS-XSS',
+    1,
+    'routes/hello.js',
+    `
+app.get('/hello', (req, res) => {
+  res.json({ greeting: 'Hello', name: req.query.name });
+});`,
+  ),
+  s(
+    'VS-XSS',
+    2,
+    'public/message.js',
+    `
+const params = new URLSearchParams(window.location.search);
+document.getElementById('msg').textContent = params.get('msg');`,
+  ),
+  s(
+    'VS-XSS',
+    3,
+    'components/Bio.jsx',
+    `
+import DOMPurify from 'dompurify';
+export function Bio({ html }) {
+  return <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} />;
+}`,
+  ),
+  s(
+    'VS-XSS',
+    4,
+    'routes/hello.js',
+    `
+const escapeHtml = require('escape-html');
+app.get('/hello', (req, res) => {
+  res.send('<p>Hello ' + escapeHtml(req.query.name) + '</p>');
+});`,
+  ),
+  s(
+    'VS-XSS',
+    5,
+    'routes/profile.js',
+    `
+app.get('/profile', (req, res) => {
+  res.render('profile', { name: req.query.name });
+});`,
+  ),
+
+  // ── VS-SECRET ────────────────────────────────────────────
+  v(
+    'VS-SECRET',
+    1,
+    'lib/github.js',
+    `
+const { Octokit } = require('@octokit/rest');
+const octokit = new Octokit({ auth: '${FAKE_GITHUB_TOKEN}' });`,
+  ),
+  v(
+    'VS-SECRET',
+    2,
+    'lib/s3.ts',
+    `
+const s3 = new S3Client({
+  region: 'ap-northeast-2',
+  credentials: { accessKeyId: '${FAKE_AWS_KEY_ID}', secretAccessKey: process.env.AWS_SECRET },
+});`,
+  ),
+  v(
+    'VS-SECRET',
+    3,
+    'config/db.js',
+    `
+const DB_HOST = 'db.internal';
+const DB_PASSWORD = 'Tr0ub4dor&3x!';
+module.exports = { host: DB_HOST, password: DB_PASSWORD };`,
+  ),
+  v(
+    'VS-SECRET',
+    4,
+    'lib/payments.ts',
+    `
+import Stripe from 'stripe';
+export const stripe = new Stripe('${FAKE_STRIPE_KEY}');`,
+  ),
+  v(
+    'VS-SECRET',
+    5,
+    '.env',
+    `
+NODE_ENV=production
+DATABASE_URL=postgres://admin:${FAKE_DB_PASSWORD}@db.internal:5432/app`,
+  ),
+  s(
+    'VS-SECRET',
+    1,
+    'lib/github.js',
+    `
+const { Octokit } = require('@octokit/rest');
+const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });`,
+  ),
+  s(
+    'VS-SECRET',
+    2,
+    'config/api.js',
+    `
+// 배포 전에 실제 값으로 교체
+const apiKey = 'your-api-key-here';`,
+  ),
+  s(
+    'VS-SECRET',
+    3,
+    '.env.example',
+    `
+STRIPE_SECRET_KEY=
+DB_PASSWORD=changeme`,
+  ),
+  s(
+    'VS-SECRET',
+    4,
+    'forms/signup.ts',
+    `
+const passwordMinLength = 8;
+const passwordField = 'password';
+export const rules = { passwordMinLength, passwordField };`,
+  ),
+  s(
+    'VS-SECRET',
+    5,
+    'forms/validate.js',
+    `
+function validate(password) {
+  if (password.length < 8) throw new Error('Password must be at least 8 characters');
+  return true;
+}`,
+  ),
+
+  // ── VS-PATH ──────────────────────────────────────────────
+  v(
+    'VS-PATH',
+    1,
+    'routes/files.js',
+    `
+const path = require('path');
+app.get('/files', (req, res) => {
+  res.sendFile(path.join(__dirname, 'uploads', req.query.file));
+});`,
+  ),
+  v(
+    'VS-PATH',
+    2,
+    'routes/docs.js',
+    `
+const fs = require('fs');
+app.get('/docs/:name', (req, res) => {
+  fs.readFile('./docs/' + req.params.name, 'utf8', (err, data) => res.send(data));
+});`,
+  ),
+  v(
+    'VS-PATH',
+    3,
+    'routes/template.ts',
+    `
+import { readFile } from 'fs/promises';
+export async function render(req, res) {
+  const html = await readFile(\`./templates/\${req.body.template}.html\`, 'utf8');
+  res.type('html').send(html);
+}`,
+  ),
+  v(
+    'VS-PATH',
+    4,
+    'routes/upload.js',
+    `
+const fs = require('fs');
+const path = require('path');
+app.delete('/upload', (req, res) => {
+  fs.unlinkSync(path.resolve(UPLOAD_DIR, req.body.filename));
+  res.sendStatus(204);
+});`,
+  ),
+  v(
+    'VS-PATH',
+    5,
+    'routes/download.js',
+    `
+app.get('/download', (req, res) => {
+  res.download(req.query.path);
+});`,
+  ),
+  s(
+    'VS-PATH',
+    1,
+    'routes/files.js',
+    `
+const path = require('path');
+app.get('/files/:name', (req, res) => {
+  res.sendFile(req.params.name, { root: path.join(__dirname, 'public') });
+});`,
+  ),
+  s(
+    'VS-PATH',
+    2,
+    'routes/files.js',
+    `
+const fs = require('fs');
+const path = require('path');
+app.get('/files', (req, res) => {
+  fs.readFile(path.join(__dirname, 'uploads', path.basename(req.query.file)), (err, data) => res.send(data));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    3,
+    'config/load.js',
+    `
+const fs = require('fs');
+const path = require('path');
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));`,
+  ),
+  s(
+    'VS-PATH',
+    4,
+    'routes/reports.js',
+    `
+const fs = require('fs');
+const REPORTS = { daily: 'reports/daily.csv', weekly: 'reports/weekly.csv' };
+app.get('/reports', (req, res) => {
+  const file = REPORTS[req.query.kind];
+  if (!file) return res.sendStatus(404);
+  fs.createReadStream(file).pipe(res);
+});`,
+  ),
+  s(
+    'VS-PATH',
+    5,
+    'routes/notes.js',
+    `
+const fs = require('fs');
+app.post('/notes', (req, res) => {
+  fs.writeFileSync('./data/notes.txt', req.body.content);
+  res.sendStatus(201);
+});`,
+  ),
+
+  // ── VS-SSRF ──────────────────────────────────────────────
+  v(
+    'VS-SSRF',
+    1,
+    'routes/proxy.js',
+    `
+app.get('/proxy', async (req, res) => {
+  const r = await fetch(req.query.url);
+  res.send(await r.text());
+});`,
+  ),
+  v(
+    'VS-SSRF',
+    2,
+    'routes/webhook.ts',
+    `
+import axios from 'axios';
+export async function testWebhook(req, res) {
+  await axios.post(req.body.webhookUrl, { ping: true });
+  res.sendStatus(204);
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    3,
+    'routes/status.js',
+    `
+const http = require('http');
+app.get('/status', (req, res) => {
+  http.get(\`http://\${req.query.host}/health\`, (r) => r.pipe(res));
+});`,
+  ),
+  v(
+    'VS-SSRF',
+    4,
+    'routes/preview.js',
+    `
+const got = require('got');
+app.get('/preview/:target', async (req, res) => {
+  const body = await got(decodeURIComponent(req.params.target)).text();
+  res.send(body);
+});`,
+  ),
+  v(
+    'VS-SSRF',
+    5,
+    'routes/image.ts',
+    `
+import axios from 'axios';
+export async function image(req, res) {
+  const { data } = await axios({ method: 'get', url: req.query.image, responseType: 'arraybuffer' });
+  res.send(data);
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    1,
+    'routes/github.js',
+    `
+app.get('/gh/:user', async (req, res) => {
+  const r = await fetch(\`https://api.github.com/users/\${encodeURIComponent(req.params.user)}\`);
+  res.json(await r.json());
+});`,
+  ),
+  s(
+    'VS-SSRF',
+    2,
+    'jobs/health.js',
+    `
+async function check() {
+  const r = await fetch('https://api.example.com/health');
+  return r.ok;
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    3,
+    'lib/client.ts',
+    `
+import axios from 'axios';
+const API_BASE = process.env.API_BASE;
+export const listItems = () => axios.get(API_BASE + '/items');`,
+  ),
+  s(
+    'VS-SSRF',
+    4,
+    'routes/services.js',
+    `
+const SERVICES = { billing: 'https://billing.internal/api', search: 'https://search.internal/api' };
+app.get('/svc', async (req, res) => {
+  const target = SERVICES[req.query.service];
+  if (!target) return res.sendStatus(400);
+  const r = await fetch(target);
+  res.json(await r.json());
+});`,
+  ),
+  s(
+    'VS-SSRF',
+    5,
+    'lib/api.js',
+    `
+export async function fetchItems() {
+  const r = await fetch(\`\${process.env.API_URL}/items\`);
+  return r.json();
+}`,
+  ),
+
+  // ── VS-CRYPTO ────────────────────────────────────────────
+  v(
+    'VS-CRYPTO',
+    1,
+    'auth/hash.js',
+    `
+const crypto = require('crypto');
+function hashPassword(password) {
+  return crypto.createHash('md5').update(password).digest('hex');
+}`,
+  ),
+  v(
+    'VS-CRYPTO',
+    2,
+    'auth/token.ts',
+    `
+import { createHash } from 'crypto';
+export const fingerprint = (value: string) => createHash('sha1').update(value).digest('hex');`,
+  ),
+  v(
+    'VS-CRYPTO',
+    3,
+    'lib/legacy.js',
+    `
+const crypto = require('crypto');
+const cipher = crypto.createCipheriv('des-ede3-cbc', key, iv);`,
+  ),
+  v(
+    'VS-CRYPTO',
+    4,
+    'lib/encrypt.js',
+    `
+const crypto = require('crypto');
+function encrypt(data, key) {
+  const cipher = crypto.createCipheriv('aes-128-ecb', key, null);
+  return Buffer.concat([cipher.update(data), cipher.final()]);
+}`,
+  ),
+  v(
+    'VS-CRYPTO',
+    5,
+    'client/hash.js',
+    `
+import CryptoJS from 'crypto-js';
+export const hash = (password) => CryptoJS.MD5(password).toString();`,
+  ),
+  s(
+    'VS-CRYPTO',
+    1,
+    'lib/digest.js',
+    `
+const crypto = require('crypto');
+const digest = crypto.createHash('sha256').update(data).digest('hex');`,
+  ),
+  s(
+    'VS-CRYPTO',
+    2,
+    'lib/encrypt.js',
+    `
+const crypto = require('crypto');
+function encrypt(data, key) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  return Buffer.concat([iv, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
+}`,
+  ),
+  s(
+    'VS-CRYPTO',
+    3,
+    'auth/hash.js',
+    `
+const crypto = require('crypto');
+const hash = (password, salt) => crypto.scryptSync(password, salt, 64).toString('hex');`,
+  ),
+  s(
+    'VS-CRYPTO',
+    4,
+    'lib/sign.js',
+    `
+const crypto = require('crypto');
+const signature = crypto.createHmac('sha256', process.env.SIGNING_KEY).update(body).digest('hex');`,
+  ),
+  s(
+    'VS-CRYPTO',
+    5,
+    'lib/token.js',
+    `
+const crypto = require('crypto');
+const token = crypto.randomBytes(32).toString('hex');`,
+  ),
+
+  // ── VS-DESER ─────────────────────────────────────────────
+  v(
+    'VS-DESER',
+    1,
+    'routes/profile.js',
+    `
+const serialize = require('node-serialize');
+app.get('/profile', (req, res) => {
+  const profile = serialize.unserialize(req.cookies.profile);
+  res.json(profile);
+});`,
+  ),
+  v(
+    'VS-DESER',
+    2,
+    'routes/import.ts',
+    `
+import { unserialize } from 'node-serialize';
+export function importData(req, res) {
+  const data = unserialize(Buffer.from(req.body.data, 'base64').toString());
+  res.json(data);
+}`,
+  ),
+  v(
+    'VS-DESER',
+    3,
+    'routes/config.js',
+    `
+const yaml = require('js-yaml');
+app.post('/config', (req, res) => {
+  const config = yaml.load(req.body.config, { schema: yaml.DEFAULT_FULL_SCHEMA });
+  res.json(config);
+});`,
+  ),
+  v(
+    'VS-DESER',
+    4,
+    'lib/settings.js',
+    `
+const yaml = require('js-yaml');
+const fs = require('fs');
+const settings = yaml.unsafeLoad(fs.readFileSync('settings.yml', 'utf8'));`,
+  ),
+  v(
+    'VS-DESER',
+    5,
+    'routes/state.js',
+    `
+const v8 = require('v8');
+app.post('/state', (req, res) => {
+  const state = v8.deserialize(Buffer.from(req.body.payload, 'base64'));
+  res.json(state);
+});`,
+  ),
+  s(
+    'VS-DESER',
+    1,
+    'routes/import.js',
+    `
+app.post('/import', (req, res) => {
+  const data = JSON.parse(req.body.data);
+  res.json(data);
+});`,
+  ),
+  s(
+    'VS-DESER',
+    2,
+    'routes/config.js',
+    `
+const yaml = require('js-yaml');
+app.post('/config', (req, res) => {
+  res.json(yaml.load(req.body.config));
+});`,
+  ),
+  s(
+    'VS-DESER',
+    3,
+    'lib/parse.ts',
+    `
+import { z } from 'zod';
+const Profile = z.object({ name: z.string() });
+export const parseProfile = (raw: string) => Profile.parse(JSON.parse(raw));`,
+  ),
+  s(
+    'VS-DESER',
+    4,
+    'lib/cache.js',
+    `
+const serialize = require('node-serialize');
+const saved = serialize.serialize({ theme: 'dark' });`,
+  ),
+  s(
+    'VS-DESER',
+    5,
+    'lib/clone.js',
+    `
+export const copy = (state) => structuredClone(state);`,
+  ),
+
+  // ── VS-CORS ──────────────────────────────────────────────
+  v(
+    'VS-CORS',
+    1,
+    'server.js',
+    `
+const cors = require('cors');
+app.use(cors());`,
+  ),
+  v(
+    'VS-CORS',
+    2,
+    'server.js',
+    `
+const cors = require('cors');
+app.use(cors({ origin: '*' }));`,
+  ),
+  v(
+    'VS-CORS',
+    3,
+    'server.js',
+    `
+const cors = require('cors');
+app.use(cors({ origin: true, credentials: true }));`,
+  ),
+  v(
+    'VS-CORS',
+    4,
+    'middleware/headers.js',
+    `
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  next();
+});`,
+  ),
+  v(
+    'VS-CORS',
+    5,
+    'middleware/cors.js',
+    `
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', req.headers.origin);
+  res.header('Access-Control-Allow-Credentials', 'true');
+  next();
+});`,
+  ),
+  s(
+    'VS-CORS',
+    1,
+    'server.js',
+    `
+const cors = require('cors');
+app.use(cors({ origin: ['https://app.example.com'], credentials: true }));`,
+  ),
+  s(
+    'VS-CORS',
+    2,
+    'middleware/headers.js',
+    `
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', 'https://app.example.com');
+  next();
+});`,
+  ),
+  s(
+    'VS-CORS',
+    3,
+    'server.ts',
+    `
+import cors from '@fastify/cors';
+await app.register(cors, { origin: process.env.ALLOWED_ORIGIN });`,
+  ),
+  s(
+    'VS-CORS',
+    4,
+    'server.js',
+    `
+const cors = require('cors');
+const ALLOWED = ['https://app.example.com', 'https://admin.example.com'];
+app.use(cors({ origin: (origin, cb) => cb(null, ALLOWED.includes(origin)) }));`,
+  ),
+  s(
+    'VS-CORS',
+    5,
+    'middleware/json.js',
+    `
+app.use((req, res, next) => {
+  res.setHeader('Content-Type', 'application/json');
+  next();
+});`,
+  ),
+
+  // ── VS-JWT ───────────────────────────────────────────────
+  v(
+    'VS-JWT',
+    1,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+function auth(req, res, next) {
+  req.user = jwt.decode(req.headers.authorization.split(' ')[1]);
+  next();
+}`,
+  ),
+  v(
+    'VS-JWT',
+    2,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token) => jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256', 'none'] });`,
+  ),
+  v(
+    'VS-JWT',
+    3,
+    'lib/token.js',
+    `
+const jwt = require('jsonwebtoken');
+const issue = (payload) => jwt.sign(payload, '', { algorithm: 'none' });`,
+  ),
+  v(
+    'VS-JWT',
+    4,
+    'middleware/session.ts',
+    `
+import jwt from 'jsonwebtoken';
+export const read = (token: string) => jwt.verify(token, process.env.JWT_SECRET!, { ignoreExpiration: true });`,
+  ),
+  v(
+    'VS-JWT',
+    5,
+    'middleware/admin.ts',
+    `
+import { decodeJwt } from 'jose';
+export function isAdmin(token: string) {
+  const claims = decodeJwt(token);
+  return claims.role === 'admin';
+}`,
+  ),
+  s(
+    'VS-JWT',
+    1,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token) => jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });`,
+  ),
+  s(
+    'VS-JWT',
+    2,
+    'lib/token.js',
+    `
+const jwt = require('jsonwebtoken');
+const issue = (user) => jwt.sign({ sub: user.id }, process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '1h' });`,
+  ),
+  s(
+    'VS-JWT',
+    3,
+    'middleware/auth.ts',
+    `
+import { jwtVerify } from 'jose';
+export const verify = (token: string, key: Uint8Array) => jwtVerify(token, key, { algorithms: ['HS256'] });`,
+  ),
+  s(
+    'VS-JWT',
+    4,
+    'lib/inspect.js',
+    `
+function headerOf(token) {
+  return JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString());
+}`,
+  ),
+  s(
+    'VS-JWT',
+    5,
+    'middleware/rs.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token) => jwt.verify(token, publicKey, { algorithms: ['RS256'], audience: 'api' });`,
+  ),
+
+  // ── VS-REDIRECT ──────────────────────────────────────────
+  v(
+    'VS-REDIRECT',
+    1,
+    'routes/login.js',
+    `
+app.post('/login', (req, res) => {
+  res.redirect(req.query.returnTo);
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    2,
+    'routes/logout.js',
+    `
+app.post('/logout', (req, res) => {
+  res.redirect(302, req.body.next);
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    3,
+    'public/after-login.js',
+    `
+const next = new URLSearchParams(location.search).get('next');
+window.location.href = next;`,
+  ),
+  v(
+    'VS-REDIRECT',
+    4,
+    'server/raw.js',
+    `
+function handler(req, res) {
+  res.writeHead(302, { Location: req.query.url });
+  res.end();
+}`,
+  ),
+  v(
+    'VS-REDIRECT',
+    5,
+    'app/login/LoginForm.tsx',
+    `
+'use client';
+import { useRouter, useSearchParams } from 'next/navigation';
+export function LoginForm() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const onSuccess = () => router.push(searchParams.get('callbackUrl'));
+  return <button onClick={onSuccess}>로그인</button>;
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    1,
+    'routes/login.js',
+    `
+app.post('/login', (req, res) => {
+  res.redirect('/dashboard');
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    2,
+    'routes/users.js',
+    `
+app.post('/users', (req, res) => {
+  res.redirect(\`/users/\${req.params.id}\`);
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    3,
+    'routes/login.js',
+    `
+const ALLOWED_REDIRECTS = ['/home', '/settings'];
+app.post('/login', (req, res) => {
+  const target = ALLOWED_REDIRECTS.includes(req.query.next) ? req.query.next : '/home';
+  res.redirect(target);
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    4,
+    'public/logout.js',
+    `
+function logout() {
+  localStorage.clear();
+  window.location.href = '/login';
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    5,
+    'middleware.ts',
+    `
+import { NextResponse } from 'next/server';
+export function middleware(request) {
+  if (!request.cookies.get('session')) {
+    return NextResponse.redirect(new URL('/login', request.url));
+  }
+  return NextResponse.next();
+}`,
+  ),
+
+  // ── VS-EVAL ──────────────────────────────────────────────
+  v(
+    'VS-EVAL',
+    1,
+    'routes/calc.js',
+    `
+app.post('/calc', (req, res) => {
+  res.json({ result: eval(req.body.expression) });
+});`,
+  ),
+  v(
+    'VS-EVAL',
+    2,
+    'routes/formula.js',
+    `
+app.post('/formula', (req, res) => {
+  const fn = new Function('a', 'b', req.body.code);
+  res.json({ result: fn(1, 2) });
+});`,
+  ),
+  v(
+    'VS-EVAL',
+    3,
+    'public/refresh.js',
+    `
+const id = new URLSearchParams(location.search).get('id');
+setTimeout('refresh(' + id + ')', 1000);`,
+  ),
+  v(
+    'VS-EVAL',
+    4,
+    'routes/script.js',
+    `
+const vm = require('vm');
+app.post('/script', (req, res) => {
+  const result = vm.runInNewContext(req.body.script, { Math });
+  res.json({ result });
+});`,
+  ),
+  v(
+    'VS-EVAL',
+    5,
+    'lib/legacy-json.js',
+    `
+function parseLegacy(rawJson) {
+  return eval('(' + rawJson + ')');
+}`,
+  ),
+  s(
+    'VS-EVAL',
+    1,
+    'routes/import.js',
+    `
+app.post('/import', (req, res) => {
+  res.json(JSON.parse(req.body.json));
+});`,
+  ),
+  s(
+    'VS-EVAL',
+    2,
+    'public/refresh.js',
+    `
+const id = new URLSearchParams(location.search).get('id');
+setTimeout(() => refresh(id), 1000);`,
+  ),
+  s(
+    'VS-EVAL',
+    3,
+    'routes/calc.js',
+    `
+const { evaluate } = require('mathjs');
+app.post('/calc', (req, res) => {
+  res.json({ result: evaluate(req.body.expression) });
+});`,
+  ),
+  s(
+    'VS-EVAL',
+    4,
+    'routes/sandbox.js',
+    `
+const vm = require('vm');
+app.get('/double', (req, res) => {
+  res.json({ result: vm.runInNewContext('x * 2', { x: Number(req.query.x) }) });
+});`,
+  ),
+  s(
+    'VS-EVAL',
+    5,
+    'lib/timer.js',
+    `
+function poll(task) {
+  setInterval(task, 5000);
+}`,
+  ),
+];
