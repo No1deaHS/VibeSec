@@ -130,8 +130,9 @@ link.href = '/posts/' + encodeURIComponent(id); // 앞부분(경로·스킴)을 
 \`\`\`
 
 ## 체크리스트
-- 템플릿 엔진의 자동 이스케이프를 끄지 않는다.
+- 템플릿 엔진의 자동 이스케이프를 끄지 않는다 (swig·nunjucks \`autoescape: false\`, Handlebars \`noEscape: true\` 금지).
 - \`innerHTML\`, \`dangerouslySetInnerHTML\` 대신 \`textContent\`·JSX 바인딩을 쓴다.
+- Angular 의 \`bypassSecurityTrustHtml\` 등은 정화를 끄므로 사용자 데이터에 쓰지 않는다.
 - HTML을 꼭 넣어야 하면 DOMPurify 등으로 정화한다.
 - 링크 주소에 입력을 넣을 때는 \`http:\`·\`https:\` 스킴만 허용한다 (\`javascript:\` 차단).
 - \`onclick="…"\` 속성·\`setAttribute('onclick', …)\` 로 코드를 만들지 말고 \`addEventListener\` 를 쓴다.`,
@@ -323,6 +324,8 @@ const user = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] }
 
 ## 체크리스트
 - 인증에는 항상 \`verify\` 를 쓰고 허용 알고리즘을 명시한다.
+- 공개 키로 검증할 때는 \`algorithms: ['RS256']\` 처럼 고정해 RS256↔HS256 혼동 공격을 막는다.
+- \`express-jwt\` 는 \`algorithms\` 옵션이 필수인 최신 버전을, \`jws.verify\` 는 알고리즘 인자를 넣는 형태를 쓴다.
 - \`ignoreExpiration\` 은 끄지 않는다.`,
   },
   {

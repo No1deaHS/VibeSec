@@ -13,6 +13,7 @@ coverage/
 
 # 도구 산출물
 strix_runs/
+.cache/
 *.tsbuildinfo
 next-env.d.ts
 # Playwright CLI output (may contain credentials)

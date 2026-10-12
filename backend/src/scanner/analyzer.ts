@@ -5,7 +5,7 @@
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
 import type * as t from '@babel/types';
-import { isAstLanguage, type Language, usesJsx } from './languages.js';
+import { isAstLanguage, type Language, skipsNamedSecrets, usesJsx } from './languages.js';
 import { getRule, type RuleCode, type Severity } from './rules.js';
 import {
   isLikelySecretValue,
@@ -56,6 +56,8 @@ type ModuleKey =
   | 'fs'
   | 'jsonwebtoken'
   | 'jose'
+  | 'express-jwt'
+  | 'jws'
   | 'cors'
   | 'node-serialize'
   | 'js-yaml'
@@ -85,6 +87,8 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   'graceful-fs': 'fs',
   jsonwebtoken: 'jsonwebtoken',
   jose: 'jose',
+  'express-jwt': 'express-jwt',
+  jws: 'jws',
   cors: 'cors',
   '@fastify/cors': 'cors',
   'node-serialize': 'node-serialize',
@@ -221,8 +225,26 @@ function isExplicitForeignImport(path: AnyPath, name: string): boolean {
   return decl.isVariableDeclarator() && requireSource((decl.node as t.VariableDeclarator).init) !== null;
 }
 
+/** (x as T)·x!·(x) 처럼 타입 표기만 덧붙인 식의 알맹이 */
+function unwrapNode(node: t.Node | null | undefined): t.Node | null {
+  let current = node ?? null;
+  while (
+    current &&
+    (current.type === 'TSAsExpression' ||
+      current.type === 'TSSatisfiesExpression' ||
+      current.type === 'TSNonNullExpression' ||
+      current.type === 'TSTypeAssertion' ||
+      current.type === 'TypeCastExpression' ||
+      current.type === 'ParenthesizedExpression')
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
 function resolveCallee(path: AnyPath, imports: Imports): Callee {
-  const callee = (path.node as t.CallExpression | t.NewExpression).callee as t.Node;
+  // (jws.verify as (…) => boolean)(token, key) 처럼 형 변환한 함수 호출도 원래 함수로 본다.
+  const callee = unwrapNode((path.node as t.CallExpression | t.NewExpression).callee as t.Node) as t.Node;
   if (callee.type === 'Identifier') {
     const named = imports.named.get(callee.name);
     if (named) return { module: named.module, fn: named.imported, root: callee.name };
@@ -381,6 +403,8 @@ class FileAnalyzer {
   constructor(
     private readonly imports: Imports,
     secretLines: Set<number>,
+    /** false 면 이름 기반 시크릿(password = '…')을 보지 않는다 (테스트·번역 파일) */
+    private readonly namedSecrets: boolean,
   ) {
     this.secretLines = secretLines;
   }
@@ -521,6 +545,19 @@ class FileAnalyzer {
           path.node,
           this.tainted(arg) ? 'HIGH' : 'MEDIUM',
           'document.write 로 동적 HTML 을 출력합니다.',
+        );
+      }
+      return;
+    }
+    // Angular: DomSanitizer.bypassSecurityTrustHtml(x) 는 기본 정화를 끄고 값을 그대로 신뢰한다.
+    if (/^bypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)$/.test(callee.fn)) {
+      if (arg?.node && !isStaticValue(arg) && !isSanitizerCall(arg.node)) {
+        const tainted = this.tainted(arg);
+        this.add(
+          'VS-XSS',
+          path.node,
+          tainted ? 'HIGH' : 'MEDIUM',
+          `${callee.fn} 로 Angular 의 HTML 정화를 끄고 ${tainted ? '사용자 입력' : '동적 값'}을 그대로 신뢰합니다.`,
         );
       }
       return;
@@ -817,6 +854,19 @@ class FileAnalyzer {
     if (node.computed) return;
     const key = propName(node.key);
     if (!key) return;
+    // swig·nunjucks { autoescape: false }, Handlebars { noEscape: true }
+    if (
+      (key === 'autoescape' && node.value.type === 'BooleanLiteral' && !node.value.value) ||
+      (key === 'noEscape' && isTrue(node.value))
+    ) {
+      this.add(
+        'VS-XSS',
+        node,
+        'MEDIUM',
+        '템플릿 엔진의 자동 이스케이프를 꺼서 템플릿에 넣는 모든 값이 HTML 로 해석됩니다.',
+      );
+      return;
+    }
     if (key.toLowerCase() === 'access-control-allow-origin' && literalValue(node.value) === '*') {
       this.add('VS-CORS', node, 'MEDIUM', 'Access-Control-Allow-Origin 헤더를 * 로 설정합니다.');
       return;
@@ -833,6 +883,13 @@ class FileAnalyzer {
     if (SENSITIVE_NAME.test(key)) this.secretLiteral(key, path.get('value') as AnyPath);
   }
 
+  /** 변수·속성 이름 (publicKey, config.jwt.publicKey → 'publicKey') */
+  private nameOf(node: t.Node | null | undefined): string {
+    const inner = unwrapNode(node);
+    if (inner?.type === 'Identifier') return inner.name;
+    return propertyName(inner) ?? '';
+  }
+
   // VS-JWT
   private checkJwt(path: AnyPath, callee: Callee, args: AnyPath[]): void {
     const { module, fn } = callee;
@@ -842,6 +899,32 @@ class FileAnalyzer {
         path.node,
         'MEDIUM',
         'decodeJwt 는 서명을 검증하지 않습니다. 인증에는 jwtVerify 를 사용하세요.',
+      );
+      return;
+    }
+    // express-jwt 6 이상은 algorithms 가 필수다. 없으면 구버전으로 none·알고리즘 혼동 토큰을 통과시킬 수 있다.
+    if (module === 'express-jwt' && ['default', 'expressjwt', 'jwt'].includes(fn)) {
+      const options = unwrapNode(args[0]?.node);
+      const algorithms = objectProp(options, 'algorithms');
+      if (options?.type === 'ObjectExpression' && (!algorithms || arrayHasLiteral(algorithms, 'none'))) {
+        this.add(
+          'VS-JWT',
+          path.node,
+          'HIGH',
+          algorithms
+            ? "express-jwt 가 'none' 알고리즘을 허용합니다."
+            : 'express-jwt 에 algorithms 를 지정하지 않아 none·알고리즘 혼동 공격으로 위조 토큰이 통과될 수 있습니다.',
+        );
+      }
+      return;
+    }
+    // jws.verify(토큰, 키): 알고리즘을 토큰 헤더에 맡기는 구버전 사용법 (jws.verify(토큰, 'RS256', 키) 가 안전)
+    if (module === 'jws' && fn === 'verify' && args.length === 2) {
+      this.add(
+        'VS-JWT',
+        path.node,
+        'MEDIUM',
+        "jws.verify 에 알고리즘을 지정하지 않았습니다. jws.verify(토큰, 'RS256', 키) 처럼 고정하세요.",
       );
       return;
     }
@@ -864,6 +947,13 @@ class FileAnalyzer {
         this.add('VS-JWT', path.node, 'MEDIUM', 'ignoreExpiration: true 로 만료된 토큰을 허용합니다.');
       } else if (key && (key.type === 'NullLiteral' || literalValue(key) === '')) {
         this.add('VS-JWT', path.node, 'HIGH', '빈 키로 JWT 를 검증합니다.');
+      } else if (!objectProp(options, 'algorithms') && /public|pubkey|cert/i.test(this.nameOf(key))) {
+        this.add(
+          'VS-JWT',
+          path.node,
+          'MEDIUM',
+          '공개 키로 검증하면서 algorithms 를 지정하지 않아 RS256↔HS256 알고리즘 혼동 공격에 노출될 수 있습니다.',
+        );
       }
       return;
     }
@@ -1008,6 +1098,7 @@ class FileAnalyzer {
 
   // VS-SECRET (AST: 민감한 이름 = 리터럴)
   secretLiteral(name: string, valuePath: AnyPath | null | undefined): void {
+    if (!this.namedSecrets) return;
     const node = valuePath?.node as t.Node | undefined;
     const value = literalValue(node);
     if (!node?.loc || value === null || !isLikelySecretValue(value)) return;
@@ -1060,11 +1151,13 @@ function dedupe(findings: Finding[]): Finding[] {
     .sort((a, b) => a.startLine - b.startLine || (a.startCol ?? 0) - (b.startCol ?? 0));
 }
 
-function secretTokenFindings(content: string, language: Language): Finding[] {
+function secretTokenFindings(content: string, language: Language, namedSecrets: boolean): Finding[] {
   const rule = getRule('VS-SECRET');
   const tokens = scanSecretTokens(content).map((m) => ({ ...m, confidence: 'HIGH' as const }));
   const assignments =
-    language === 'text' ? scanSecretAssignmentsText(content).map((m) => ({ ...m, confidence: 'MEDIUM' as const })) : [];
+    language === 'text' && namedSecrets
+      ? scanSecretAssignmentsText(content).map((m) => ({ ...m, confidence: 'MEDIUM' as const }))
+      : [];
   const lines = new Set(tokens.map((m) => m.line));
   return [...tokens, ...assignments.filter((m) => !lines.has(m.line))].map((m) => ({
     ruleCode: 'VS-SECRET' as const,
@@ -1096,17 +1189,24 @@ export function parserOptions(path: string, language: Language, errorRecovery: b
 }
 
 export function analyzeSource(path: string, content: string, language: Language): AnalysisResult {
-  const secretFindings = secretTokenFindings(content, language);
+  // 테스트·번역 파일은 예시 계정·화면 문구가 많아 실제 키 형식(토큰·PEM 등)만 시크릿으로 본다.
+  const namedSecrets = !skipsNamedSecrets(path);
+  const secretFindings = secretTokenFindings(content, language, namedSecrets);
   const secretLines = new Set(secretFindings.map((f) => f.startLine));
-  if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines);
+  if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines, namedSecrets);
   if (!isAstLanguage(language)) return { findings: dedupe(secretFindings), parseError: null };
 
-  const result = analyzeScript(content, parserOptions(path, language, true), secretLines);
+  const result = analyzeScript(content, parserOptions(path, language, true), secretLines, namedSecrets);
   return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
 }
 
 /** JS 코드 한 덩어리를 AST 로 분석한다 (실패하면 사유만 돌려줌). */
-function analyzeScript(code: string, options: ParserOptions, secretLines: Set<number>): AnalysisResult {
+function analyzeScript(
+  code: string,
+  options: ParserOptions,
+  secretLines: Set<number>,
+  namedSecrets: boolean,
+): AnalysisResult {
   let ast: t.File;
   try {
     ast = parse(code, options) as unknown as t.File;
@@ -1114,7 +1214,7 @@ function analyzeScript(code: string, options: ParserOptions, secretLines: Set<nu
     return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
   try {
-    const analyzer = new FileAnalyzer(collectImports(ast), secretLines);
+    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets);
     traverse(ast, {
       CallExpression: (p) => analyzer.call(p as AnyPath),
       OptionalCallExpression: (p) => analyzer.call(p as AnyPath),
@@ -1351,19 +1451,25 @@ export function htmlCodeSegments(html: string): HtmlCodeSegment[] {
  * HTML 은 코드 조각마다 따로 분석한다(한 조각의 구문 오류가 다른 조각 분석을 막지 않게).
  * 탐지 위치(줄·열)는 원본 HTML 기준이다.
  */
-function analyzeHtml(path: string, html: string, secretFindings: Finding[], secretLines: Set<number>): AnalysisResult {
+function analyzeHtml(
+  path: string,
+  html: string,
+  secretFindings: Finding[],
+  secretLines: Set<number>,
+  namedSecrets: boolean,
+): AnalysisResult {
   const findings = [...secretFindings];
   const errors: string[] = [];
   const options = parserOptions(path, 'html', true);
   for (const segment of htmlCodeSegments(html)) {
     if (segment.label === null) {
-      const result = analyzeScript(segment.code, options, secretLines);
+      const result = analyzeScript(segment.code, options, secretLines, namedSecrets);
       findings.push(...result.findings);
       if (result.parseError) errors.push(result.parseError);
       continue;
     }
     // 속성 코드의 줄 번호는 원본과 달라 시크릿 중복 확인은 위치를 옮긴 뒤에 한다.
-    const result = analyzeScript(segment.code, options, new Set());
+    const result = analyzeScript(segment.code, options, new Set(), namedSecrets);
     for (const finding of result.findings.map(segment.place)) {
       if (finding.ruleCode === 'VS-SECRET' && secretLines.has(finding.startLine)) continue;
       findings.push(finding);

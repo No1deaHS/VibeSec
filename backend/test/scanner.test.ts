@@ -147,6 +147,20 @@ describe('시크릿 마스킹', () => {
   ])('자리표시자 "%s" 는 시크릿이 아니다', (value) => {
     expect(isLikelySecretValue(value)).toBe(false);
   });
+
+  it('번역 문구처럼 영문 밖 글자가 대부분인 값은 시크릿이 아니다 (비ASCII 기호 하나 섞인 비밀번호는 시크릿)', () => {
+    expect(isLikelySecretValue('กรุณาระบุรหัสผ่าน')).toBe(false);
+    expect(isLikelySecretValue('パスワードを入力してください')).toBe(false);
+    expect(isLikelySecretValue('0Y8rMnww$*9VFYE§59-!Fg1L6t')).toBe(true);
+  });
+
+  it('테스트·번역 파일은 이름 기반 시크릿만 건너뛰고 실제 키 형식은 계속 탐지한다', () => {
+    const token = ['gh', 'p_', 'B'.repeat(36)].join('');
+    const code = `const password = 'Fixture-Pass-2024';\nconst auth = '${token}';`;
+    const messages = (path: string) => analyzeSource(path, code, 'typescript').findings.map((f) => f.message);
+    expect(messages('test/api/login.spec.ts')).toEqual([expect.stringContaining('GitHub')]);
+    expect(messages('src/login.ts')).toHaveLength(2);
+  });
 });
 
 describe('업로드 파일 분류·경로 검증', () => {

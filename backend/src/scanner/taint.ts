@@ -152,6 +152,75 @@ export function isSourceChain(chain: string[]): boolean {
   return false;
 }
 
+/** 구조 분해 패턴 안에서 식별자까지의 키 경로: ({ query: { to } }) 의 to → ['query', 'to'] */
+export function patternKeys(pattern: t.Node | null | undefined, target: t.Identifier): string[] | null {
+  if (!pattern) return null;
+  if (pattern === target) return [];
+  switch (pattern.type) {
+    case 'ObjectPattern':
+      for (const prop of pattern.properties) {
+        if (prop.type === 'RestElement') {
+          const rest = patternKeys(prop.argument, target);
+          if (rest) return rest;
+          continue;
+        }
+        const key =
+          !prop.computed && prop.key.type === 'Identifier'
+            ? prop.key.name
+            : prop.key.type === 'StringLiteral'
+              ? prop.key.value
+              : '*';
+        const inner = patternKeys(prop.value, target);
+        if (inner) return [key, ...inner];
+      }
+      return null;
+    case 'ArrayPattern':
+      for (const element of pattern.elements) {
+        const inner = patternKeys(element, target);
+        if (inner) return ['*', ...inner];
+      }
+      return null;
+    case 'AssignmentPattern':
+      return patternKeys(pattern.left, target);
+    default:
+      return null;
+  }
+}
+
+const RESPONSE_PARAMS = new Set(['res', 'response', 'reply', 'resp', 'h']);
+
+function typeReferenceName(node: t.Node): string | null {
+  const annotation = (node as { typeAnnotation?: t.Node | null }).typeAnnotation;
+  if (annotation?.type !== 'TSTypeAnnotation') return null;
+  const type = annotation.typeAnnotation;
+  if (type.type !== 'TSTypeReference') return null;
+  return type.typeName.type === 'Identifier'
+    ? type.typeName.name
+    : type.typeName.type === 'TSQualifiedName'
+      ? type.typeName.right.name
+      : null;
+}
+
+/**
+ * 요청 핸들러의 첫 매개변수를 구조 분해한 값이 요청 입력(query·body·params …)인지.
+ * 핸들러 판단: 타입이 …Request 이거나, 두 번째 매개변수 이름이 res·reply 등인 함수.
+ */
+function isDestructuredRequestParam(param: AnyPath, identifier: t.Identifier): boolean {
+  const fn = param.parentPath;
+  if (!fn?.isFunction()) return false;
+  const params = (fn.node as t.Function).params;
+  if (params[0] !== param.node) return false;
+  const pattern = param.node.type === 'AssignmentPattern' ? (param.node as t.AssignmentPattern).left : param.node;
+  if (pattern.type !== 'ObjectPattern') return false;
+  const second = params[1];
+  const isHandler =
+    /Request$/.test(typeReferenceName(pattern) ?? '') ||
+    (second?.type === 'Identifier' && RESPONSE_PARAMS.has(second.name));
+  if (!isHandler) return false;
+  const keys = patternKeys(pattern, identifier);
+  return !!keys?.length && isSourceChain(['req', ...keys]);
+}
+
 export function calleeChain(callee: t.Node): string[] | null {
   if (callee.type === 'Identifier') return [callee.name];
   return memberChain(callee);
@@ -276,9 +345,15 @@ export class TaintTracker {
     seen.add(binding.identifier);
 
     const decl = binding.path as AnyPath;
+    // ({ query }: Request, res) => … 처럼 요청 객체를 매개변수에서 바로 구조 분해
+    if (binding.kind === 'param' && isDestructuredRequestParam(decl, binding.identifier)) return true;
     if (decl.isVariableDeclarator()) {
       const init = decl.get('init') as AnyPath;
       if (init.node && this.check(init, depth + 1, seen)) return true;
+      // const { query } = req → req.query
+      const keys = patternKeys((decl.node as t.VariableDeclarator).id, binding.identifier);
+      const base = init.node ? memberChain(init.node) : null;
+      if (keys?.length && base && isSourceChain([...base, ...keys])) return true;
       // for (const item of req.body.items)
       const loop = decl.parentPath?.parentPath as AnyPath | null;
       if (!init.node && loop && (loop.isForOfStatement() || loop.isForInStatement())) {

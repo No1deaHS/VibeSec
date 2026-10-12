@@ -16,7 +16,8 @@
     "lint": "biome check",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "benchmark": "tsx scripts/benchmark.ts"
+    "benchmark": "tsx scripts/benchmark.ts",
+    "validate:external": "tsx scripts/external-validation.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",

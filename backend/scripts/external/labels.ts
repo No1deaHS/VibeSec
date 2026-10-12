@@ -1,0 +1,394 @@
+/**
+ * 외부 검증 세트: 공개 취약 프로젝트의 "알려진 취약점" 정답과 탐지 결과 판정 기록.
+ * 정답은 각 프로젝트가 스스로 밝힌 것만 쓴다 (출처를 source 에 남김).
+ * - Juice Shop: 소스의 `vuln-code-snippet vuln-line` 표시, data/static/challenges.yml 의 챌린지
+ * - NodeGoat: app/views/tutorial/*.html 의 OWASP Top 10 해설
+ */
+import type { RuleCode } from '../../src/scanner/rules.js';
+
+export interface ExternalProject {
+  name: string;
+  repo: string;
+  commit: string;
+}
+
+export const PROJECTS: ExternalProject[] = [
+  {
+    name: 'juice-shop',
+    repo: 'https://github.com/juice-shop/juice-shop.git',
+    commit: 'e39a3bdb8c61295c31fa4e0a03485e68a8ca12a4',
+  },
+  {
+    name: 'nodegoat',
+    repo: 'https://github.com/OWASP/NodeGoat.git',
+    commit: 'c5cb68a7084e4ae7dcc60e6a98768720a81841e8',
+  },
+];
+
+/** 규칙 12종의 범위 안에 있는 알려진 취약점 (Recall 분모) */
+export interface KnownVuln {
+  id: string;
+  project: string;
+  rule: RuleCode;
+  path: string;
+  line: number;
+  source: string;
+  note: string;
+}
+
+/** 탐지 위치가 정답 줄에서 이만큼 떨어져 있어도 같은 취약점으로 본다. */
+export const LINE_WINDOW = 3;
+
+export const KNOWN_VULNS: KnownVuln[] = [
+  {
+    id: 'JS-SQLI-LOGIN',
+    project: 'juice-shop',
+    rule: 'VS-SQLI',
+    path: 'routes/login.ts',
+    line: 34,
+    source: 'vuln-line loginAdminChallenge',
+    note: '로그인 SQL 에 req.body.email 결합',
+  },
+  {
+    id: 'JS-SQLI-SEARCH',
+    project: 'juice-shop',
+    rule: 'VS-SQLI',
+    path: 'routes/search.ts',
+    line: 23,
+    source: 'vuln-line unionSqlInjectionChallenge',
+    note: '검색 SQL 에 검색어 결합',
+  },
+  {
+    id: 'JS-XSS-LOCAL',
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/app/search-result/search-result.component.ts',
+    line: 146,
+    source: 'vuln-line localXssChallenge',
+    note: 'Angular bypassSecurityTrustHtml(검색어)',
+  },
+  {
+    id: 'JS-XSS-RESTFUL',
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/app/search-result/search-result.component.ts',
+    line: 113,
+    source: 'vuln-line restfulXssChallenge',
+    note: 'Angular bypassSecurityTrustHtml(상품 설명)',
+  },
+  {
+    id: 'JS-REDIRECT',
+    project: 'juice-shop',
+    rule: 'VS-REDIRECT',
+    path: 'routes/redirect.ts',
+    line: 18,
+    source: 'vuln-line redirectChallenge (허용 목록 includes 우회)',
+    note: '구조 분해한 ({ query }) 의 query.to 로 리다이렉트',
+  },
+  {
+    id: 'JS-SSRF',
+    project: 'juice-shop',
+    rule: 'VS-SSRF',
+    path: 'routes/profileImageUrlUpload.ts',
+    line: 24,
+    source: 'challenges.yml ssrfChallenge',
+    note: '프로필 이미지 URL 로 서버가 요청',
+  },
+  {
+    id: 'JS-EVAL-SSTI',
+    project: 'juice-shop',
+    rule: 'VS-EVAL',
+    path: 'routes/userProfile.ts',
+    line: 65,
+    source: 'challenges.yml sstiChallenge',
+    note: '사용자 이름 속 #{…} 를 eval',
+  },
+  {
+    id: 'JS-EVAL-RCE',
+    project: 'juice-shop',
+    rule: 'VS-EVAL',
+    path: 'routes/b2bOrder.ts',
+    line: 23,
+    source: 'challenges.yml rceChallenge',
+    note: 'vm 샌드박스 안 safeEval(사용자 입력)',
+  },
+  {
+    id: 'JS-CRYPTO-MD5',
+    project: 'juice-shop',
+    rule: 'VS-CRYPTO',
+    path: 'lib/insecurity.ts',
+    line: 41,
+    source: 'challenges.yml weirdCryptoChallenge',
+    note: '비밀번호 해시에 MD5',
+  },
+  {
+    id: 'JS-SECRET-IAC-KEY',
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'terraform/networking.tf',
+    line: 171,
+    source: 'vuln-code-snippet iacLeakedKeyChallenge',
+    note: 'Terraform 에 RSA 개인 키',
+  },
+  {
+    id: 'JS-SECRET-TEST-CRED',
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'frontend/src/app/login/login.component.ts',
+    line: 69,
+    source: 'challenges.yml exposedCredentialsChallenge',
+    note: '클라이언트 코드에 유효한 테스트 계정 비밀번호',
+  },
+  {
+    id: 'JS-JWT-ALG',
+    project: 'juice-shop',
+    rule: 'VS-JWT',
+    path: 'lib/insecurity.ts',
+    line: 52,
+    source: 'challenges.yml jwtForgedChallenge·jwtUnsignedChallenge',
+    note: '알고리즘을 고정하지 않은 JWT 검증 (none·RS/HS 혼동)',
+  },
+  {
+    id: 'NG-EVAL',
+    project: 'nodegoat',
+    rule: 'VS-EVAL',
+    path: 'app/routes/contributions.js',
+    line: 32,
+    source: 'tutorial a1.html Server-Side JS Injection',
+    note: 'eval(req.body.preTax)',
+  },
+  {
+    id: 'NG-REDIRECT',
+    project: 'nodegoat',
+    rule: 'VS-REDIRECT',
+    path: 'app/routes/index.js',
+    line: 72,
+    source: 'tutorial a10.html',
+    note: 'res.redirect(req.query.url)',
+  },
+  {
+    id: 'NG-SSRF',
+    project: 'nodegoat',
+    rule: 'VS-SSRF',
+    path: 'app/routes/research.js',
+    line: 16,
+    source: 'tutorial ssrf.html',
+    note: 'needle.get(req.query.url + symbol)',
+  },
+  {
+    id: 'NG-XSS-AUTOESCAPE',
+    project: 'nodegoat',
+    rule: 'VS-XSS',
+    path: 'server.js',
+    line: 137,
+    source: 'tutorial a3.html',
+    note: '템플릿 엔진(swig) autoescape: false',
+  },
+  {
+    id: 'NG-SECRET-COOKIE',
+    project: 'nodegoat',
+    rule: 'VS-SECRET',
+    path: 'config/env/all.js',
+    line: 8,
+    source: 'tutorial a5.html',
+    note: '세션 쿠키 서명 키 하드코딩',
+  },
+];
+
+/** 규칙 12종 밖이라 Recall 에는 넣지 않고 범위 공백으로만 보고하는 취약점 */
+export const OUT_OF_SCOPE = [
+  {
+    id: 'JS-NOSQL-REVIEWS',
+    project: 'juice-shop',
+    path: 'routes/updateProductReviews.ts',
+    line: 18,
+    source: 'vuln-line noSqlReviewsChallenge',
+    note: 'NoSQL 인젝션 (MongoDB update 조건에 req.body.id)',
+  },
+  {
+    id: 'NG-NOSQL-WHERE',
+    project: 'nodegoat',
+    path: 'app/data/allocations-dao.js',
+    line: 78,
+    source: 'tutorial a1.html',
+    note: 'NoSQL 인젝션 ($where 에 threshold 결합, routes/allocations.js 에서 전달)',
+  },
+];
+
+/** 정답 목록에 없는 탐지의 판정 (Precision 계산용). path 는 정확한 경로 또는 정규식 */
+export interface Triage {
+  project: string;
+  rule: RuleCode;
+  path: string | RegExp;
+  verdict: 'TP' | 'FP';
+  reason: string;
+}
+
+const TEST_FILES = /(^|\/)(test|tests|__tests__|cypress|e2e)\/|\.(spec|test)\.[cm]?[jt]sx?$/;
+
+export const TRIAGE: Triage[] = [
+  // Juice Shop: 정답 외 실제 취약
+  ...[
+    'dbSchemaChallenge_1.ts',
+    'dbSchemaChallenge_3.ts',
+    'unionSqlInjectionChallenge_1.ts',
+    'unionSqlInjectionChallenge_3.ts',
+  ].map(
+    (file): Triage => ({
+      project: 'juice-shop',
+      rule: 'VS-SQLI',
+      path: `data/static/codefixes/${file}`,
+      verdict: 'TP',
+      reason: 'Juice Shop 이 오답으로 둔 수정안 (여전히 취약)',
+    }),
+  ),
+  {
+    project: 'juice-shop',
+    rule: 'VS-PATH',
+    path: /^routes\/vulnCode(Fixes|Snippet)\.ts$/,
+    verdict: 'TP',
+    reason: 'req.body.key 로 파일 경로를 만들어 ../ 로 다른 .info.yml 을 읽을 수 있음',
+  },
+  { project: 'juice-shop', rule: 'VS-CORS', path: 'server.ts', verdict: 'TP', reason: 'cors() 로 모든 출처 허용' },
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: /^data\/static\/codefixes\/(localXss|restfulXss|xssBonus)Challenge_\d\.ts$/,
+    verdict: 'TP',
+    reason: 'Juice Shop 이 오답으로 둔 수정안 (다른 bypassSecurityTrust* 로 바꿔도 여전히 취약)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: /^frontend\/src\/app\/(about|administration|last-login-ip|track-result)\/[\w-]+\.component\.ts$/,
+    verdict: 'TP',
+    reason: '저장·헤더·반사형 XSS 챌린지 지점 (사용자 데이터를 bypassSecurityTrustHtml)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-JWT',
+    path: 'lib/insecurity.ts',
+    verdict: 'TP',
+    reason: '공개 키 검증에 알고리즘 미고정 (알고리즘 혼동)',
+  },
+  // Juice Shop: 오탐
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/app/data-export/data-export.component.ts',
+    verdict: 'FP',
+    reason: '서버가 만든 캡차 이미지(SVG)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/app/score-board/score-board.component.ts',
+    verdict: 'FP',
+    reason: '앱이 정의한 챌린지 설명 문구',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-PATH',
+    path: /^routes\/(keyServer|logfileServer|quarantineServer)\.ts$/,
+    verdict: 'FP',
+    reason: "includes('/') 검사로 하위 폴더 이동을 막은 뒤 사용",
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/assets/private/three.js',
+    verdict: 'FP',
+    reason: '번들된 외부 라이브러리 내부 코드',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-XSS',
+    path: 'frontend/src/hacking-instructor/index.ts',
+    verdict: 'FP',
+    reason: '개발자가 쓴 정적 힌트 문구를 출력',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-JWT',
+    path: 'routes/authenticatedUsers.ts',
+    verdict: 'FP',
+    reason: '표시용 iat 조회, 인증에 쓰지 않음',
+  },
+  { project: 'juice-shop', rule: 'VS-JWT', path: 'routes/verify.ts', verdict: 'FP', reason: '챌린지 판정 코드' },
+  {
+    project: 'juice-shop',
+    rule: 'VS-EVAL',
+    path: 'routes/captcha.ts',
+    verdict: 'FP',
+    reason: '난수·고정 연산자로 만든 식',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-PATH',
+    path: 'routes/profileImageUrlUpload.ts',
+    verdict: 'FP',
+    reason: '확장자를 허용 목록 조건식으로 검사한 값',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-CRYPTO',
+    path: 'scripts/package.mjs',
+    verdict: 'FP',
+    reason: '배포 파일 체크섬 용도의 MD5',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-PATH',
+    path: 'server.ts',
+    verdict: 'FP',
+    reason: 'startsWith 로 기준 폴더 밖 경로를 막은 뒤 사용',
+  },
+  { project: 'juice-shop', rule: 'VS-EVAL', path: TEST_FILES, verdict: 'FP', reason: '테스트 코드' },
+  // Juice Shop: 시크릿
+  { project: 'juice-shop', rule: 'VS-SECRET', path: TEST_FILES, verdict: 'FP', reason: '테스트 코드의 예시 계정' },
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: /^frontend\/src\/assets\/i18n\//,
+    verdict: 'FP',
+    reason: '번역 문구 (비밀번호 입력란 라벨)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'data/static/users.yml',
+    verdict: 'TP',
+    reason: '시드 사용자 비밀번호 평문',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'routes/login.ts',
+    verdict: 'TP',
+    reason: '실제 계정 비밀번호를 비교문에 하드코딩',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: /^(infrastructure\/terraform\/networking\.tf|lib\/insecurity\.ts|data\/static\/codefixes\/iacLeakedKeyChallenge_\d+\.tf)$/,
+    verdict: 'TP',
+    reason: 'RSA 개인 키 하드코딩',
+  },
+  // NodeGoat
+  {
+    project: 'nodegoat',
+    rule: 'VS-EVAL',
+    path: 'app/routes/contributions.js',
+    verdict: 'TP',
+    reason: 'eval(req.body.*) 나머지 2곳',
+  },
+  { project: 'nodegoat', rule: 'VS-CMDI', path: 'Gruntfile.js', verdict: 'FP', reason: '빌드 스크립트, 개발자 설정값' },
+  {
+    project: 'nodegoat',
+    rule: 'VS-SECRET',
+    path: /^(artifacts\/db-reset\.js|config\/env\/\w+\.js)$/,
+    verdict: 'TP',
+    reason: '시드 계정 비밀번호·API 키 하드코딩',
+  },
+  { project: 'nodegoat', rule: 'VS-SECRET', path: TEST_FILES, verdict: 'FP', reason: '테스트 코드의 예시 계정' },
+];

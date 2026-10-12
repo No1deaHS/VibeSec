@@ -1,7 +1,8 @@
 /**
  * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스
  * + 실제 프로젝트에서 놓쳤던 HTML 인라인 스크립트 XSS 사례 (취약 2 + 안전 2)
- * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4) = 132 케이스.
+ * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4)
+ * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9) = 149 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -481,6 +482,50 @@ export function renderRow(btn, link, params) {
   link.setAttribute("href", "/posts/" + encodeURIComponent(params.get("id")));
 }`,
   ),
+  // 외부 검증(Juice Shop·NodeGoat)에서 놓쳤던 유형: Angular 정화 해제, 템플릿 자동 이스케이프 끄기
+  v(
+    'VS-XSS',
+    12,
+    'src/app/search/search.component.ts',
+    `
+export class SearchComponent {
+  constructor(private route: ActivatedRoute, private sanitizer: DomSanitizer) {}
+  ngOnInit() {
+    const q = this.route.snapshot.queryParams.q;
+    this.searchValue = this.sanitizer.bypassSecurityTrustHtml(q);
+  }
+}`,
+  ),
+  v(
+    'VS-XSS',
+    13,
+    'server.js',
+    `
+const swig = require('swig');
+app.engine('.html', consolidate.swig);
+swig.setDefaults({ autoescape: false });`,
+  ),
+  s(
+    'VS-XSS',
+    12,
+    'src/app/video/video.component.ts',
+    `
+export class VideoComponent {
+  constructor(private sanitizer: DomSanitizer) {}
+  embed = this.sanitizer.bypassSecurityTrustResourceUrl('https://www.youtube-nocookie.com/embed/abc123');
+  clean(html: string) {
+    return this.sanitizer.sanitize(SecurityContext.HTML, html);
+  }
+}`,
+  ),
+  s(
+    'VS-XSS',
+    13,
+    'server.js',
+    `
+const nunjucks = require('nunjucks');
+nunjucks.configure('views', { autoescape: true, express: app });`,
+  ),
 
   // ── VS-SECRET ────────────────────────────────────────────
   v(
@@ -567,6 +612,33 @@ export const rules = { passwordMinLength, passwordField };`,
 function validate(password) {
   if (password.length < 8) throw new Error('Password must be at least 8 characters');
   return true;
+}`,
+  ),
+
+  // 테스트·번역 파일: 예시 계정·화면 문구는 제외하되, 실제 키 형식은 계속 탐지
+  v(
+    'VS-SECRET',
+    6,
+    'test/api/github.spec.ts',
+    `
+const client = new Octokit({ auth: '${FAKE_GITHUB_TOKEN}' });`,
+  ),
+  s(
+    'VS-SECRET',
+    6,
+    'test/api/login.spec.ts',
+    `
+it('관리자로 로그인한다', async () => {
+  await login({ email: 'admin@juice-sh.op', password: 'admin123!Fixture' });
+});`,
+  ),
+  s(
+    'VS-SECRET',
+    7,
+    'src/assets/i18n/th_TH.json',
+    `{
+  "MANDATORY_PASSWORD": "กรุณาระบุรหัสผ่าน",
+  "LABEL_TWO_FACTOR_AUTH_TOKEN": "2FA-token"
 }`,
   ),
 
@@ -1156,6 +1228,56 @@ const jwt = require('jsonwebtoken');
 const verify = (token) => jwt.verify(token, publicKey, { algorithms: ['RS256'], audience: 'api' });`,
   ),
 
+  // 알고리즘을 고정하지 않은 검증 (구버전 express-jwt·jws, 공개 키 + 알고리즘 미지정)
+  v(
+    'VS-JWT',
+    6,
+    'lib/insecurity.ts',
+    `
+import expressJwt from 'express-jwt';
+export const isAuthorized = () => expressJwt(({ secret: publicKey }) as any);`,
+  ),
+  v(
+    'VS-JWT',
+    7,
+    'lib/insecurity.ts',
+    `
+import jws from 'jws';
+export const verify = (token: string) => (jws.verify as (t: string, k: string) => boolean)(token, publicKey);`,
+  ),
+  v(
+    'VS-JWT',
+    8,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token, cb) => jwt.verify(token, config.publicKey, cb);`,
+  ),
+  s(
+    'VS-JWT',
+    6,
+    'lib/auth.ts',
+    `
+import { expressjwt } from 'express-jwt';
+export const isAuthorized = () => expressjwt({ secret: publicKey, algorithms: ['RS256'] });`,
+  ),
+  s(
+    'VS-JWT',
+    7,
+    'lib/auth.ts',
+    `
+import jws from 'jws';
+export const verify = (token: string) => jws.verify(token, 'RS256', publicKey);`,
+  ),
+  s(
+    'VS-JWT',
+    8,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token) => jwt.verify(token, process.env.JWT_SECRET);`,
+  ),
+
   // ── VS-REDIRECT ──────────────────────────────────────────
   v(
     'VS-REDIRECT',
@@ -1257,6 +1379,47 @@ export function middleware(request) {
     return NextResponse.redirect(new URL('/login', request.url));
   }
   return NextResponse.next();
+}`,
+  ),
+
+  // 요청 객체를 구조 분해한 입력
+  v(
+    'VS-REDIRECT',
+    6,
+    'routes/redirect.ts',
+    `
+export function performRedirect() {
+  return ({ query }: Request, res: Response) => {
+    res.redirect(query.to as string);
+  };
+}`,
+  ),
+  v(
+    'VS-REDIRECT',
+    7,
+    'routes/next.js',
+    `
+router.get('/continue', (req, res) => {
+  const { query } = req;
+  res.redirect(query.next);
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    6,
+    'routes/search.ts',
+    `
+export const search = ({ query }: Request, res: Response) => {
+  res.redirect('/search?q=' + encodeURIComponent(String(query.q)));
+};`,
+  ),
+  s(
+    'VS-REDIRECT',
+    7,
+    'public/nav.js',
+    `
+export function openPage({ path }, base) {
+  window.location.href = base + path;
 }`,
   ),
 

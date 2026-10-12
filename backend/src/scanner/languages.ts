@@ -59,6 +59,17 @@ export function classifyFile(path: string): FileClass {
 
 export const isAstLanguage = (language: Language): boolean => language === 'javascript' || language === 'typescript';
 
+const TEST_PATH =
+  /(^|\/)(?:tests?|__tests__|__mocks__|spec|cypress|e2e|fixtures?)\/|\.(?:spec|test|e2e)\.[cm]?[jt]sx?$/i;
+
+const LOCALE_PATH = /(^|\/)(?:i18n|l10n|locales?|langs?|translations?)\//i;
+
+/**
+ * 이름 기반 시크릿(password = '…')을 건너뛸 파일: 예시 계정이 많은 테스트 코드와,
+ * "비밀번호"·"토큰" 같은 화면 문구가 값인 번역 파일. 실제 키 형식(토큰·PEM 등)은 계속 탐지한다.
+ */
+export const skipsNamedSecrets = (path: string): boolean => TEST_PATH.test(path) || LOCALE_PATH.test(path);
+
 /**
  * JSX 구문을 켤지: .ts 에 JSX 를 켜면 `<T>expr` 형 변환을 파싱하지 못하고,
  * HTML 안의 <script> 는 일반 JS 라 JSX 가 필요 없다.
