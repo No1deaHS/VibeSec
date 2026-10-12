@@ -1,0 +1,190 @@
+# VibeSec (바이브섹)
+
+AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을 점검하고, 안전한 리팩토링 코드를 추천하는 웹 서비스입니다.
+
+**MVP 범위**: 코드 업로드 → 비동기 보안 스캔 → 결과 조회 (end-to-end)
+
+| 기능 | 내용 |
+|---|---|
+| F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 12종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
+| F2. 결과 조회 | 보안 점수·심각도 분포, 취약점 목록·필터, 코드 하이라이팅, 원본↔추천 코드 비교, 채택/오탐 신고 피드백 |
+
+2차 범위(미구현): GitHub OAuth·Webhook·PR 스캔/코멘트, 프로젝트 단위 추이 대시보드, SSE 실시간 진행, 추천 재생성·버전 관리, Refresh Token, zip 업로드.
+
+---
+
+## 구조
+
+```
+브라우저 ──▶ Next.js (frontend, :3000) ──/api/v1 프록시──▶ Fastify API (backend, :4000)
+                                                            │  POST /scans → DB 저장 + 큐 등록 → 202
+                                                            ▼
+                                     PostgreSQL ◀── 스캔 워커 (BullMQ) ◀── Redis 큐
+                                                     AST 분석 → AI 검증 → 점수
+```
+
+| 폴더 | 내용 |
+|---|---|
+| `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
+| `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
+| `backend/src/routes` | REST API 15개 (+ `/health`) |
+| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5 = 120건) |
+| `frontend/src` | Next.js App Router 화면 |
+
+### 기술 스택
+Node.js 24 · TypeScript · Fastify 5 · PostgreSQL 16 · Redis 7 + BullMQ 6 · Babel 8 · Claude API(`claude-opus-5-5`) · Next.js 16 · Tailwind CSS 4 · Vitest · Biome
+
+---
+
+## 실행 방법
+
+준비물: Node.js 22 이상, Docker
+
+```bash
+# 1) 환경 변수 — 키 이름만 있는 예시를 복사해 값을 채운다 (.env 는 커밋 금지)
+cp .env.example .env
+#    POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET(32자 이상)을 채우고
+#    DATABASE_URL·TEST_DATABASE_URL·REDIS_URL 에 같은 비밀번호를 넣는다.
+#    ANTHROPIC_API_KEY 는 선택 (없으면 AI 검증 없이 AST 결과만 저장)
+
+# 2) PostgreSQL + Redis
+docker compose up -d
+
+# 3) 백엔드 (API 서버와 워커를 각각 실행, 시작 시 마이그레이션 자동 적용)
+cd backend && npm install
+npm run dev          # API  http://localhost:4000  (Swagger UI: /docs)
+npm run dev:worker   # 스캔 워커
+
+# 4) 프런트엔드
+cd frontend && npm install
+npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프록시)
+```
+
+프로덕션: `npm run build` 후 `npm start` / `npm run start:worker`. 프런트엔드의 `/api/v1` 프록시 주소는 **빌드 시점**의 `BACKEND_URL` 로 정해집니다.
+
+---
+
+## API (15개, 기본 경로 `/api/v1`)
+
+Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
+
+| # | Method | Path | 기능 | 인증 |
+|---|---|---|---|---|
+| 1 | POST | `/auth/signup` | 회원가입 | - |
+| 2 | POST | `/auth/login` | 로그인 (Access Token 발급) | - |
+| 3 | GET | `/users/me` | 내 정보 | JWT |
+| 4 | POST | `/scans` | 코드 업로드 + 스캔 요청 → **202** + `Location` | JWT |
+| 5 | GET | `/scans` | 내 스캔 목록 (page, size, status) | JWT |
+| 6 | GET | `/scans/{scanId}` | 상태·요약 (폴링 대상) | JWT |
+| 7 | DELETE | `/scans/{scanId}` | 스캔·업로드 원문 삭제 | JWT |
+| 8 | GET | `/scans/{scanId}/files` | 파일 목록·파일별 취약점 수 | JWT |
+| 9 | GET | `/scans/{scanId}/files/{fileId}` | 하이라이팅용 원문 + 취약 구간 | JWT |
+| 10 | GET | `/scans/{scanId}/vulnerabilities` | 취약점 목록 (severity, owasp, path, status, includeRejected) | JWT |
+| 11 | GET | `/vulnerabilities/{vulnId}` | 상세 (규칙·위치·AI 판정·추천 코드) | JWT |
+| 12 | PATCH | `/vulnerabilities/{vulnId}` | 피드백: `status`(오탐 신고), `adoption`(채택 여부) | JWT |
+| 13 | GET | `/rules` | 탐지 규칙 목록 (OWASP·CWE) | - |
+| 14 | GET | `/rules/{ruleCode}` | 개선 가이드 (Markdown) | - |
+| 15 | GET | `/metrics` | 탐지 정확도·채택률·오탐 신고율·스캔 완료율 | JWT |
+
+**공통 규칙**
+- 경로는 복수 명사, 상태 변경은 `PATCH`, JSON 필드는 camelCase, 시간은 ISO-8601(UTC)
+- 성공 `{ "data": … }` / 목록 `{ "data": [ … ], "meta": { "page", "size", "total" } }`
+- 실패 `{ "error": { "code", "message" } }` — `VALIDATION_ERROR` 400 · `UNAUTHORIZED` 401 · `NOT_FOUND` 404 · `CONFLICT` 409 · `PAYLOAD_TOO_LARGE` 413 · `RATE_LIMITED` 429 · `INTERNAL_ERROR` 500
+- 비동기: 오래 걸리는 작업은 `202` + `Location` + `{ "data": { "id", "status": "QUEUED" } }` → `GET` 폴링. 상태는 `QUEUED → RUNNING → COMPLETED | FAILED`
+- 다른 사용자의 리소스는 존재 여부를 숨기기 위해 404 로 응답
+
+---
+
+## 데이터 모델 (4개 테이블)
+
+| 테이블 | 존재 이유 |
+|---|---|
+| `users` | 스캔 소유권(내 결과만 조회), 채택률 집계 주체 |
+| `scans` | 비동기 작업 단위 — 상태·단계·점수·심각도별 개수·처리 시간 |
+| `scan_files` | 워커 입력 + 하이라이팅 원문 + 파일별 분석/스킵 사유. 분석이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 `SOURCE_RETENTION_DAYS`(기본 7일) 후 자동 삭제 |
+| `vulnerabilities` | 탐지 결과 + AI 판정 + 추천 코드 + 사용자 피드백(오탐 신고·채택) |
+
+탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql`
+
+---
+
+## 탐지 규칙 (12종, OWASP Top 10 2021)
+
+| 코드 | 취약점 | OWASP | CWE | 기본 심각도 |
+|---|---|---|---|---|
+| VS-SQLI | SQL Injection | A03 | CWE-89 | CRITICAL |
+| VS-CMDI | OS Command Injection | A03 | CWE-78 | CRITICAL |
+| VS-XSS | Cross-Site Scripting | A03 | CWE-79 | HIGH |
+| VS-SECRET | 하드코딩된 API Key·비밀번호 | A07 | CWE-798 | CRITICAL |
+| VS-PATH | Path Traversal | A01 | CWE-22 | HIGH |
+| VS-SSRF | Server-Side Request Forgery | A10 | CWE-918 | HIGH |
+| VS-CRYPTO | 취약한 해시·암호 | A02 | CWE-327 | MEDIUM |
+| VS-DESER | 안전하지 않은 역직렬화 | A08 | CWE-502 | HIGH |
+| VS-CORS | 모든 출처 허용 CORS | A05 | CWE-942 | MEDIUM |
+| VS-JWT | JWT 서명 미검증·none 허용 | A07 | CWE-347 | HIGH |
+| VS-REDIRECT | Open Redirect | A01 | CWE-601 | MEDIUM |
+| VS-EVAL | eval 등 동적 코드 실행 | A03 | CWE-95 | HIGH |
+
+분석 대상: JS/TS(`.js .jsx .mjs .cjs .ts .tsx`)는 AST 분석, 설정 파일(`.env .json .yml .py …`)은 하드코딩 시크릿만 검사합니다.
+
+**2단계 판정**: AST 규칙이 후보를 넓게 찾고 → AI 가 실제 취약 여부(`CONFIRMED`/`REJECTED`)와 수정 코드를 JSON 으로 돌려줍니다. 응답은 스키마(zod)와 구문 분석(Babel)으로 검증하고, 실패하면 이유를 알려 1회 재요청, 그래도 실패하면 AST 결과만 저장(`UNVERIFIED`)합니다. AI 에는 시크릿을 마스킹한 후보 구간과 주변 문맥만 보냅니다.
+
+**보안 점수** = 100 − (Critical×10 + High×5 + Medium×2 + Low×0.5), 최저 0. AI 오탐 판정과 사용자 오탐 신고는 제외합니다.
+
+---
+
+## 성과 지표
+
+| 지표 | 정의 | 측정 |
+|---|---|---|
+| **탐지 정확도** | 라벨된 벤치마크의 Recall = TP/(TP+FN), Precision = TP/(TP+FP) | `npm run benchmark` (CI 게이트: 10종 이상, 둘 다 80% 이상) |
+| **채택률** | 채택(ACCEPTED) ÷ 유효 추천(VALID)이 제공된 취약점 수 | 상세 화면 "추천 코드 채택" → `PATCH` 기록 → `GET /metrics` |
+
+보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
+
+현재 벤치마크 결과: 12종 · 120건 · Precision 100% · Recall 100%.
+> ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 신뢰할 수 있는 정확도를 위해서는 팀이 별도로 작성한 검증 세트나 공개 취약 프로젝트(예: OWASP NodeGoat, Juice Shop)로 다시 측정해야 합니다.
+
+---
+
+## 테스트
+
+```bash
+cd backend
+npm test            # 단위 + 통합 (실제 PostgreSQL 테스트 DB·Redis·BullMQ 워커, AI 만 가짜)
+npm run benchmark   # 탐지 정확도 표
+npm run lint && npm run typecheck
+```
+
+- `test/scanner.test.ts`: 벤치마크 120건, 위치 계산, 시크릿 마스킹, 경로 검증, 점수
+- `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
+- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표, 권한(404)·검증·413·429
+- `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업
+
+통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
+
+---
+
+## 협업 규칙 (GitHub)
+
+- 브랜치: `main`(보호, PR 로만 병합) + `feature/<작업명>`
+- PR → main: GitHub Actions CI 가 lint · typecheck · test · 탐지 정확도 게이트 · build 를 실행 (`.github/workflows/ci.yml`)
+- 시크릿: `.env.example` 에는 키 이름만, 실제 값은 로컬 `.env`(gitignore)와 GitHub Secrets 에만 둔다
+
+---
+
+## 보안 설계 메모
+
+- 비밀번호: scrypt(N=2^15, 솔트) · 로그인 실패 시 계정 존재 여부와 무관하게 같은 응답·시간
+- JWT: HS256 고정, 발급자·대상 검증, 기본 만료 2시간 (토큰은 sessionStorage, Refresh Token 은 2차)
+- 업로드: 경로 정규화(`..`·드라이브 경로·제어 문자 거부), 5MB·300파일·파일당 512KB 제한, 바이너리 제외
+- 폴더 업로드 시 선택한 폴더의 `.gitignore`(하위 폴더 것 포함)를 브라우저에서 읽어 **GitHub에 올라가지 않는 파일은 자동 제외** — 실제로 커밋되는 파일만 점검한다
+- 실제 `.env` 파일(`.env.example` 등 견본 제외): `.gitignore` 에 있으면 자동 제외, `.gitignore` 에 없으면 GitHub에 올라가는 파일이므로 **점검에 포함하고 유출 경고**, 판단할 `.gitignore` 가 없으면 "GitHub에도 올라가는 파일인가요?"를 묻고 기본 제외
+- 시크릿 마스킹: AI 로 보내는 문맥, 저장 스니펫, 분석이 끝난 보관 원문 모두 비밀번호·키 값을 가림 (따옴표 없는 `.env`·YAML 값, 사용자명 없는 `redis://:비번@` 포함)
+- 요청 제한: IP 당 분당 300회, 로그인·가입은 IP 당 + **이메일 당** 10회(X-Forwarded-For 위조로 우회 불가), 스캔 요청 20회, 사용자당 진행 중 스캔 5개
+- 프록시: `TRUST_PROXY=loopback` (같은 호스트의 Next.js 프록시만 신뢰). 다른 호스트의 로드밸런서 뒤에 둘 때는 그 주소로 바꿔야 IP 기반 제한이 사용자별로 동작한다
+- 로그인 후 이동(`?next=`)은 URL 파서로 해석해 같은 출처만 허용 (`/\t/evil.com` 같은 우회 차단)
+- 스니펫·AI 문맥은 줄당 400자로 잘라 긴 한 줄 입력에서의 정규식 지연(ReDoS)·저장 폭증을 막음
+- 보안 헤더(CSP, X-Frame-Options 등)
+- SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
+- 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)
