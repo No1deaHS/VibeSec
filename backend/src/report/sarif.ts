@@ -132,6 +132,7 @@ export function toSarif(data: ReportData) {
           project: data.scan.projectName,
           score: data.scan.score,
           counts: data.scan.counts,
+          aiEnabled: data.scan.aiEnabled,
           generatedAt: data.generatedAt.toISOString(),
         },
       },

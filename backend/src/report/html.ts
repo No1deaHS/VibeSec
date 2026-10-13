@@ -159,7 +159,7 @@ export function toHtmlReport(data: ReportData): string {
     <div class="card"><div class="label">보안 점수</div><div class="value">${scan.score ?? '-'}<small> / 100 · ${grade(scan.score)}</small></div></div>
     <div class="card"><div class="label">미해결 취약점</div><div class="value">${open.length}<small>건</small></div><div class="label">${severityLine}</div></div>
     <div class="card"><div class="label">분석 파일</div><div class="value">${analyzed}<small> / ${files.length}개</small></div></div>
-    <div class="card"><div class="label">AI 검증 모델</div><div class="value" style="font-size:15px">${models.length ? escapeHtml(models.join(', ')) : '미사용'}</div></div>
+    <div class="card"><div class="label">AI 검증 모델</div><div class="value" style="font-size:15px">${models.length ? escapeHtml(models.join(', ')) : scan.aiEnabled ? '미사용' : '사용 안 함 (사용자 선택)'}</div></div>
   </div>
 </header>
 

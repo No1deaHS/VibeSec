@@ -22,6 +22,7 @@ interface PendingRow {
   path: string;
   language: Language;
   content: string | null;
+  ai_enabled: boolean;
 }
 
 async function markFailed(db: Db, id: number, reason: string): Promise<void> {
@@ -35,10 +36,11 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
   const { db } = deps;
   const { rows } = await db.query<PendingRow>(
     `SELECT s.id, s.version, s.hint, v.id AS vulnerability_id, v.rule_code, v.severity, v.start_line, v.end_line,
-            v.message, f.path, f.language, f.content
+            v.message, f.path, f.language, f.content, sc.ai_enabled
        FROM suggestions s
        JOIN vulnerabilities v ON v.id = s.vulnerability_id
        JOIN scan_files f ON f.id = v.scan_file_id
+       JOIN scans sc ON sc.id = v.scan_id
       WHERE s.id = $1 AND s.status = 'PENDING'`,
     [suggestionId],
   );
@@ -46,6 +48,11 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
   if (!pending) return 'SKIPPED'; // 이미 처리됐거나 삭제됨
   if (!deps.verifier) {
     await markFailed(db, pending.id, 'AI 검증이 설정되지 않아 추천을 만들 수 없습니다');
+    return 'DONE';
+  }
+  // API 가 이미 막지만, 사용자가 AI 검증을 끈 스캔의 코드는 어떤 경로로도 외부 AI 에 보내지 않는다.
+  if (!pending.ai_enabled) {
+    await markFailed(db, pending.id, 'AI 검증을 끄고 점검한 스캔이라 추천을 만들 수 없습니다');
     return 'DONE';
   }
   if (pending.content === null) {

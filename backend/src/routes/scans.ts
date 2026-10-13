@@ -38,10 +38,11 @@ interface ScanRow {
   finished_at: Date | null;
   project_id: number | null;
   project_name: string | null;
+  ai_enabled: boolean;
 }
 
 const SCAN_COLUMNS = `id, name, status, stage, score, file_count, critical_count, high_count, medium_count, low_count,
-  error_message, queued_at, started_at, finished_at, project_id,
+  error_message, queued_at, started_at, finished_at, project_id, ai_enabled,
   (SELECT p.name FROM projects p WHERE p.id = scans.project_id) AS project_name`;
 
 const scanSchema = {
@@ -71,6 +72,7 @@ const scanSchema = {
       description: '묶인 프로젝트 (추이 대시보드)',
       properties: { id: { type: 'integer' }, name: { type: 'string' } },
     },
+    aiEnabled: { type: 'boolean', description: 'AI 검증 사용 여부 (false 면 코드가 외부 AI 로 전송되지 않음)' },
   },
 } as const;
 
@@ -87,6 +89,7 @@ const toScan = (row: ScanRow) => ({
   startedAt: toIso(row.started_at),
   finishedAt: toIso(row.finished_at),
   project: row.project_id ? { id: row.project_id, name: row.project_name ?? '' } : null,
+  aiEnabled: row.ai_enabled,
 });
 
 /** 업로드 경로 정규화: 상대 경로만 허용하고 ..·드라이브 문자·제어 문자는 거부한다. */
@@ -118,7 +121,9 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
   }
 
   // ── 코드 업로드 + 스캔 요청 (비동기) ─────────────────────
-  app.post<{ Body: { name: string; projectName?: string; files: Array<{ path: string; content: string }> } }>(
+  app.post<{
+    Body: { name: string; projectName?: string; aiAnalysis?: boolean; files: Array<{ path: string; content: string }> };
+  }>(
     '/scans',
     {
       preHandler: app.authenticate,
@@ -142,6 +147,12 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
               maxLength: 100,
               pattern: '\\S',
               description: '같은 이름(대소문자 무시)의 프로젝트에 묶는다. 없으면 새로 만든다.',
+            },
+            aiAnalysis: {
+              type: 'boolean',
+              default: true,
+              description:
+                'AI 검증 사용. true 면 취약점 후보 구간과 주변 문맥(시크릿 마스킹)을 Anthropic API 로 보내 검증·수정 코드를 받는다. false 면 AST 결과만 저장하고 추천 재생성도 할 수 없다.',
             },
             files: {
               type: 'array',
@@ -221,8 +232,14 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
             )
           : null;
         const { rows } = await client.query<{ id: number }>(
-          'INSERT INTO scans (user_id, name, file_count, project_id) VALUES ($1, $2, $3, $4) RETURNING id',
-          [request.userId, request.body.name.trim(), files.length, project?.rows[0]?.id ?? null],
+          'INSERT INTO scans (user_id, name, file_count, project_id, ai_enabled) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+          [
+            request.userId,
+            request.body.name.trim(),
+            files.length,
+            project?.rows[0]?.id ?? null,
+            request.body.aiAnalysis ?? true,
+          ],
         );
         const id = rows[0]?.id;
         if (!id) throw new Error('스캔 생성 실패');

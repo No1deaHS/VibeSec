@@ -17,6 +17,8 @@ export interface ReportScan {
   startedAt: Date | null;
   finishedAt: Date | null;
   projectName: string | null;
+  /** 사용자가 AI 검증을 끄고 올린 스캔이면 false */
+  aiEnabled: boolean;
 }
 
 export interface ReportFile {
@@ -72,9 +74,10 @@ export async function loadReportData(db: Db, scanId: number, userId: number): Pr
     started_at: Date | null;
     finished_at: Date | null;
     project_name: string | null;
+    ai_enabled: boolean;
   }>(
     `SELECT s.id, s.name, s.status, s.score, s.critical_count, s.high_count, s.medium_count, s.low_count,
-            s.file_count, s.queued_at, s.started_at, s.finished_at, p.name AS project_name
+            s.file_count, s.queued_at, s.started_at, s.finished_at, s.ai_enabled, p.name AS project_name
        FROM scans s LEFT JOIN projects p ON p.id = s.project_id
       WHERE s.id = $1 AND s.user_id = $2`,
     [scanId, userId],
@@ -127,6 +130,7 @@ export async function loadReportData(db: Db, scanId: number, userId: number): Pr
       startedAt: row.started_at,
       finishedAt: row.finished_at,
       projectName: row.project_name,
+      aiEnabled: row.ai_enabled,
     },
     files: files.rows.map((f) => ({ path: f.path, language: f.language, status: f.status, skipReason: f.skip_reason })),
     findings: findings.rows

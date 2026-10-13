@@ -39,6 +39,8 @@ export interface Scan {
   progress?: { done: number; total: number } | null;
   /** 묶인 프로젝트 (추이 대시보드) */
   project?: { id: number; name: string } | null;
+  /** AI 검증 사용 여부 (false 면 코드가 외부 AI 로 전송되지 않은 스캔) */
+  aiEnabled: boolean;
 }
 
 export interface ProjectSummary {

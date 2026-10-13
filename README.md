@@ -19,6 +19,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | Refresh Token | httpOnly·SameSite=Strict 쿠키, 쓸 때마다 교체, 재사용 감지 시 그 로그인 전체 폐기. Access Token 은 15분·메모리 보관 |
 | 프로젝트 추이 대시보드 | 같은 프로젝트 이름의 스캔을 묶어 점수 추이 그래프·직전 대비 규칙별 변화 |
 | 보고서 다운로드 | **HTML**: 점수·OWASP 집계·취약점 상세·추천 코드·체크리스트를 담은 단일 파일 (스크립트 없음, 브라우저 인쇄로 PDF 저장). **SARIF 2.1.0**: GitHub Code Scanning 업로드·VS Code SARIF Viewer 용 — 오탐은 `suppressions`, 유효한 추천 코드는 `fixes` |
+| 외부 전송 고지·선택 | 업로드 화면에서 스캔마다 **AI 검증**(코드 조각 → Anthropic)을 켜고 끈다. 끈 스캔은 어떤 경로(추천 재생성 포함)로도 외부에 보내지 않는다. `/privacy` 데이터 처리 안내 |
 
 미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
 
@@ -111,7 +112,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | GET | `/projects/{projectId}` | 점수 추이·직전 대비 규칙별 변화 | JWT |
 | GET | `/scans/{scanId}/report` | 보고서 첨부 파일 (`format=html`(기본)·`sarif`). 완료 전이면 **409** | JWT |
 
-기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트), `GET /scans` 에 `projectId` 필터, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전).
+기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트)·`aiAnalysis`(AI 검증 선택, 기본 true), `GET /scans` 에 `projectId` 필터, 스캔 응답에 `aiEnabled`, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전). AI 검증을 끈 스캔의 추천 재생성은 **409**.
 
 **공통 규칙**
 - 경로는 복수 명사, 상태 변경은 `PATCH`, JSON 필드는 camelCase, 시간은 ISO-8601(UTC)
@@ -139,7 +140,9 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | `refresh_tokens` | Refresh Token 해시(원문 미저장)·로그인 묶음(family)·교체·폐기 기록. 만료 하루 뒤 정리 |
 | `projects` | 같은 코드베이스의 스캔 묶음 (`scans.project_id`). 이름은 사용자별로 대소문자 무시 고유 |
 
-탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `004_projects.sql` (서버·워커 시작 시 자동 적용)
+추가 컬럼: `scans.ai_enabled`(AI 검증 선택).
+
+탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `005_ai_consent.sql` (서버·워커 시작 시 자동 적용)
 
 ---
 
@@ -220,7 +223,7 @@ npm run lint && npm run typecheck
 
 - `test/scanner.test.ts`: 벤치마크 192건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
-- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, 권한(404)·검증·413·429
+- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증 선택, 권한(404)·검증·413·429
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
@@ -249,5 +252,6 @@ npm run lint && npm run typecheck
 - 스니펫·AI 문맥은 줄당 400자로 잘라 긴 한 줄 입력에서의 정규식 지연(ReDoS)·저장 폭증을 막음
 - 보안 헤더(CSP, X-Frame-Options 등)
 - 보고서: 파일 이름·코드·AI 설명을 모두 HTML 이스케이프하고 `<script>` 없이 `default-src 'none'` CSP 를 넣어, 받은 파일을 열어도 업로드 코드가 실행되지 않는다. 시크릿은 마스킹된 스니펫만 싣는다
+- 외부 전송: 업로드 화면에서 범위를 알리고 스캔마다 끌 수 있다. AI 검증을 끈 스캔은 API 와 워커 양쪽에서 추천 재생성을 막는다.
 - SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
 - 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)

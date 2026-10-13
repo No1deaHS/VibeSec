@@ -54,15 +54,16 @@ async function setStage(db: Db, scanId: number, stage: 'AST' | 'AI' | 'SCORE'): 
 
 export async function processScan(scanId: number, deps: ProcessDeps): Promise<ProcessOutcome> {
   const { db } = deps;
-  const started = await db.query(
+  const started = await db.query<{ ai_enabled: boolean }>(
     `UPDATE scans
         SET status = 'RUNNING', stage = 'AST', started_at = COALESCE(started_at, now()), error_message = NULL
       WHERE id = $1 AND status IN ('QUEUED', 'RUNNING')
-      RETURNING id`,
+      RETURNING ai_enabled`,
     [scanId],
   );
   // 이미 끝났거나 삭제된 스캔
-  if (started.rowCount === 0) return 'SKIPPED';
+  const scan = started.rows[0];
+  if (!scan) return 'SKIPPED';
   await notifyScan(db, { scanId });
 
   // 재시도라면 이전 시도의 부분 결과를 지우고 다시 만든다.
@@ -89,9 +90,9 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
     for (const finding of result.findings) candidates.push({ file, finding, ai: null });
   }
 
-  // 2) AI 검증 — 심각도·신뢰도 순으로 호출 상한까지만
+  // 2) AI 검증 — 심각도·신뢰도 순으로 호출 상한까지만. 사용자가 AI 검증을 끈 스캔은 외부로 보내지 않는다.
   await setStage(db, scanId, 'AI');
-  const verifier = deps.verifier;
+  const verifier = scan.ai_enabled ? deps.verifier : null;
   if (verifier && deps.maxAiCalls > 0 && candidates.length > 0) {
     const targets = [...candidates]
       .sort(

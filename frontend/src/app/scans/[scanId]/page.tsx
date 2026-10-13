@@ -112,6 +112,12 @@ function ScoreCard({ scan }: { scan: Scan }) {
         100 − (치명×10 + 높음×5 + 보통×2 + 낮음×0.5) · AI 오탐 판정·오탐 신고
         제외
       </p>
+      {scan.aiEnabled === false ? (
+        <p className="mt-2 text-xs text-ink-2">
+          AI 검증 없이 점검한 스캔입니다 — 코드가 외부로 전송되지 않았고, 오탐
+          판정·수정 코드 추천이 없습니다.
+        </p>
+      ) : null}
     </Card>
   );
 }

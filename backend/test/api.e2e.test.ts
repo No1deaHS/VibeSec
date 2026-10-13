@@ -783,6 +783,60 @@ describe('실시간 진행 (SSE)', () => {
   });
 });
 
+describe('AI 검증 선택', () => {
+  it('끄고 올리면 코드가 AI 로 가지 않고 AST 결과만 남으며, 추천 재생성도 막힌다', async () => {
+    // 다른 테스트가 남긴 스캔의 AI 요청이 섞일 수 있어 개수가 아니라 이 파일 경로가 담긴 요청이 없는지 본다.
+    const path = 'src/no-ai-consent.js';
+    const sentToAi = () => fakeAi.requests.some((r) => r.prompt.includes(path));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'AI 없이', aiAnalysis: false, files: [{ path, content: FILES[2]?.content ?? '' }] },
+    });
+    expect(res.statusCode).toBe(202);
+    const scanId = res.json().data.id;
+    const scan = await waitForScan(app, owner, scanId);
+    expect(scan).toMatchObject({ status: 'COMPLETED', aiEnabled: false, counts: { high: 1 } });
+    expect(sentToAi()).toBe(false);
+
+    const vulns = (
+      await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/vulnerabilities`, headers: auth(owner) })
+    ).json().data;
+    expect(vulns.map((v: { aiVerdict: string }) => v.aiVerdict)).toEqual(['UNVERIFIED']);
+    const regenerate = await app.inject({
+      method: 'POST',
+      url: `/api/v1/vulnerabilities/${vulns[0].id}/suggestions`,
+      headers: auth(owner),
+      payload: {},
+    });
+    expect(regenerate.statusCode).toBe(409);
+    expect(regenerate.json().error.message).toContain('AI 검증을 끄고');
+    expect(sentToAi()).toBe(false);
+
+    const report = await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/report`, headers: auth(owner) });
+    expect(report.body).toContain('사용 안 함 (사용자 선택)');
+  });
+
+  it('값을 주지 않으면 AI 검증을 쓴다 (기존 API 호환)', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'AI 기본값', files: FILES.slice(2, 3) },
+    });
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan.aiEnabled).toBe(true);
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: '형식 오류', aiAnalysis: 'no', files: FILES.slice(2, 3) },
+    });
+    expect(bad.statusCode).toBe(400);
+  });
+});
+
 describe('보고서 다운로드', () => {
   let scanId: number;
   const report = (query = '', user = owner, id = scanId) =>

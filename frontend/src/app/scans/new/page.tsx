@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type ChangeEvent, type FormEvent, useEffect, useState } from "react";
 import {
@@ -103,6 +104,45 @@ function EnvQuestion({
   );
 }
 
+const AI_CHOICE_KEY = "vibesec.aiAnalysis"; // 마지막 선택을 이 브라우저에만 기억한다
+
+/** AI 검증 사용 여부와, 켰을 때 외부(Anthropic)로 보내는 범위를 업로드 전에 알린다. */
+function AiNotice({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="rounded-md border border-line bg-plane p-4 text-sm">
+      <label className="inline-flex items-center gap-2 font-medium text-ink">
+        <input
+          type="checkbox"
+          name="aiAnalysis"
+          checked={enabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        AI 검증 사용 (권장)
+      </label>
+      <p className="mt-2 leading-6 text-ink-2">
+        켜면 탐지된 취약점 후보마다{" "}
+        <b className="font-medium text-ink">해당 코드와 앞뒤 12줄, 파일 경로</b>
+        가 Anthropic(미국)의 Claude API 로 전송되어 실제 위험 여부를 판정하고
+        수정 코드를 받습니다. 비밀번호·키 값은 가린 뒤 보내며, Anthropic 은 API
+        로 받은 데이터를 기본적으로 모델 학습에 쓰지 않습니다.
+      </p>
+      <p className="mt-1 leading-6 text-ink-2">
+        끄면 코드가 외부로 나가지 않고 AST 규칙 결과만 저장합니다 (오탐
+        판정·수정 코드 추천 없음).{" "}
+        <Link href="/privacy" className="underline hover:text-ink">
+          데이터 처리 안내
+        </Link>
+      </p>
+    </div>
+  );
+}
+
 /** .gitignore 에 없어 GitHub 에 올라가는 .env: 유출 위험이므로 점검에 포함하고 경고한다. */
 function CommittedEnvWarning({ paths }: { paths: string[] }) {
   return (
@@ -135,6 +175,24 @@ function NewScanForm() {
   const [pending, setPending] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [projectNames, setProjectNames] = useState<string[]>([]);
+  const [aiAnalysis, setAiAnalysis] = useState(true);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(AI_CHOICE_KEY) === "off") setAiAnalysis(false);
+    } catch {
+      // 저장소를 쓸 수 없는 환경(사생활 보호 모드 등)이면 기본값(켜짐)
+    }
+  }, []);
+
+  const changeAiAnalysis = (value: boolean) => {
+    setAiAnalysis(value);
+    try {
+      localStorage.setItem(AI_CHOICE_KEY, value ? "on" : "off");
+    } catch {
+      // 기억하지 못해도 이번 업로드에는 반영된다
+    }
+  };
 
   // 기존 프로젝트 이름(자동 완성)과 "이 프로젝트 다시 스캔" 링크의 ?project= 값을 불러온다.
   useEffect(() => {
@@ -301,6 +359,7 @@ function NewScanForm() {
         body: {
           name: name || "이름 없는 스캔",
           ...(projectName.trim() ? { projectName: projectName.trim() } : {}),
+          aiAnalysis,
           files: payload,
         },
       });
@@ -492,6 +551,8 @@ function NewScanForm() {
               onChange={setIncludeEnv}
             />
           ) : null}
+
+          <AiNotice enabled={aiAnalysis} onChange={changeAiAnalysis} />
 
           <ErrorBox message={error} />
           <Button type="submit" disabled={pending}>
