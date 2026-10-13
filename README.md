@@ -18,6 +18,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | 추천 재생성·버전 관리 | 이전 추천과 다른 대안을 AI 로 다시 만들기(원하는 수정 방향 입력 가능), 버전별 보기·선택, 채택한 버전 기록. 취약점마다 최대 5개 |
 | Refresh Token | httpOnly·SameSite=Strict 쿠키, 쓸 때마다 교체, 재사용 감지 시 그 로그인 전체 폐기. Access Token 은 15분·메모리 보관 |
 | 프로젝트 추이 대시보드 | 같은 프로젝트 이름의 스캔을 묶어 점수 추이 그래프·직전 대비 규칙별 변화 |
+| 보고서 다운로드 | **HTML**: 점수·OWASP 집계·취약점 상세·추천 코드·체크리스트를 담은 단일 파일 (스크립트 없음, 브라우저 인쇄로 PDF 저장). **SARIF 2.1.0**: GitHub Code Scanning 업로드·VS Code SARIF Viewer 용 — 오탐은 `suppressions`, 유효한 추천 코드는 `fixes` |
 
 미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
 
@@ -37,7 +38,8 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 |---|---|
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
-| `backend/src/routes` | REST API: MVP 15개 + 2차 범위 7개 (+ `/health`) |
+| `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 (+ `/health`) |
+| `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 192건) |
 | `frontend/src` | Next.js App Router 화면 |
 
@@ -96,7 +98,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | 14 | GET | `/rules/{ruleCode}` | 개선 가이드 (Markdown) | - |
 | 15 | GET | `/metrics` | 탐지 정확도·채택률·오탐 신고율·스캔 완료율 | JWT |
 
-**2차 범위 API (7개)**
+**2차 범위 API (8개)**
 
 | Method | Path | 기능 | 인증 |
 |---|---|---|---|
@@ -107,6 +109,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | POST | `/vulnerabilities/{vulnId}/suggestions` | 추천 다시 만들기 (`hint` 선택) → **202** + `Location` | JWT |
 | GET | `/projects` | 프로젝트 목록 (최근 점수·변화·미니 추이) | JWT |
 | GET | `/projects/{projectId}` | 점수 추이·직전 대비 규칙별 변화 | JWT |
+| GET | `/scans/{scanId}/report` | 보고서 첨부 파일 (`format=html`(기본)·`sarif`). 완료 전이면 **409** | JWT |
 
 기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트), `GET /scans` 에 `projectId` 필터, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전).
 
@@ -217,7 +220,7 @@ npm run lint && npm run typecheck
 
 - `test/scanner.test.ts`: 벤치마크 192건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
-- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표, 권한(404)·검증·413·429
+- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, 권한(404)·검증·413·429
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
@@ -245,5 +248,6 @@ npm run lint && npm run typecheck
 - 로그인 후 이동(`?next=`)은 URL 파서로 해석해 같은 출처만 허용 (`/\t/evil.com` 같은 우회 차단)
 - 스니펫·AI 문맥은 줄당 400자로 잘라 긴 한 줄 입력에서의 정규식 지연(ReDoS)·저장 폭증을 막음
 - 보안 헤더(CSP, X-Frame-Options 등)
+- 보고서: 파일 이름·코드·AI 설명을 모두 HTML 이스케이프하고 `<script>` 없이 `default-src 'none'` CSP 를 넣어, 받은 파일을 열어도 업로드 코드가 실행되지 않는다. 시크릿은 마스킹된 스니펫만 싣는다
 - SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
 - 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)

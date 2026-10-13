@@ -14,6 +14,7 @@ import { registerAuth } from './plugins/auth.js';
 import { authRoutes } from './routes/auth.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { projectRoutes } from './routes/projects.js';
+import { reportRoutes } from './routes/reports.js';
 import { ruleRoutes } from './routes/rules.js';
 import { scanRoutes } from './routes/scans.js';
 import { vulnerabilityRoutes } from './routes/vulnerabilities.js';
@@ -129,6 +130,7 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
       });
       await api.register(vulnerabilityRoutes, { db, queue, aiEnabled: Boolean(config.anthropicApiKey) });
       await api.register(projectRoutes, { db });
+      await api.register(reportRoutes, { db });
       await api.register(ruleRoutes);
       await api.register(metricsRoutes, { db });
     },
