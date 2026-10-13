@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { SeverityBadge, SeverityBar } from "@/components/Severity";
 import { Button, Card, ErrorBox, Loading, PageHeader } from "@/components/ui";
 import { ApiError } from "@/lib/api";
-import { RequireAuth, useApi } from "@/lib/auth";
+import { RequireAuth, useApi, useAuth } from "@/lib/auth";
 import {
   formatDate,
   STAGES,
@@ -14,6 +14,7 @@ import {
   scoreGrade,
   VERDICT_LABEL,
 } from "@/lib/format";
+import { streamSse } from "@/lib/sse";
 import {
   type PageMeta,
   type Scan,
@@ -66,6 +67,18 @@ function Progress({ scan }: { scan: Scan }) {
           );
         })}
       </ol>
+      {scan.progress && scan.progress.total > 0 ? (
+        <div className="mt-4">
+          <p className="text-sm text-ink-2">
+            AI 검증 {scan.progress.done} / {scan.progress.total}
+          </p>
+          <progress
+            className="mt-1 h-2 w-full max-w-sm accent-accent"
+            value={scan.progress.done}
+            max={scan.progress.total}
+          />
+        </div>
+      ) : null}
       <p className="mt-3 text-xs text-muted">
         결과가 준비되면 자동으로 표시됩니다.
       </p>
@@ -305,31 +318,64 @@ function ScanResult({ scan }: { scan: Scan }) {
 
 function ScanDetail({ scanId }: { scanId: string }) {
   const api = useApi();
+  const { token } = useAuth();
   const router = useRouter();
   const [scan, setScan] = useState<Scan | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // QUEUED/RUNNING 동안 상태를 폴링한다 (202 + Location 비동기 규격)
+  // QUEUED/RUNNING 동안은 SSE 로 진행 상황을 받는다. SSE 가 안 되는 환경이면 1.5초 폴링으로 대체한다.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cancelled = false;
-    const load = async () => {
+    const controller = new AbortController();
+    const active = (s: Scan) => s.status === "QUEUED" || s.status === "RUNNING";
+
+    const load = async (): Promise<Scan | null> => {
       try {
         const { data } = await api<Scan>(`/scans/${scanId}`);
-        if (cancelled) return;
-        setScan(data);
-        if (data.status === "QUEUED" || data.status === "RUNNING")
-          timer = setTimeout(load, 1500);
+        if (!cancelled) setScan(data);
+        return data;
       } catch (e) {
         if (!cancelled && e instanceof ApiError) setError(e.message);
+        return null;
       }
     };
-    load();
+    const poll = async () => {
+      const data = await load();
+      if (!cancelled && data && active(data)) timer = setTimeout(poll, 1500);
+    };
+    const subscribe = async () => {
+      let last: Scan | null = null;
+      try {
+        await streamSse(
+          `/scans/${scanId}/events`,
+          token,
+          (event) => {
+            if (event.event === "status") {
+              last = JSON.parse(event.data) as Scan;
+              setScan(last);
+            } else if (event.event === "deleted") {
+              setError("스캔이 삭제되었습니다");
+            }
+          },
+          controller.signal,
+        );
+        // 서버가 연결을 닫았는데(연결 시간 제한 등) 아직 진행 중이면 다시 구독한다.
+        if (!cancelled && last && active(last)) void subscribe();
+      } catch {
+        if (!cancelled) void poll();
+      }
+    };
+
+    void load().then((data) => {
+      if (!cancelled && data && active(data)) void subscribe();
+    });
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [api, scanId]);
+  }, [api, scanId, token]);
 
   async function onDelete() {
     if (!window.confirm("이 스캔과 업로드한 코드를 삭제할까요?")) return;
@@ -346,6 +392,14 @@ function ScanDetail({ scanId }: { scanId: string }) {
 
   return (
     <>
+      {scan.project ? (
+        <Link
+          href={`/projects/${scan.project.id}`}
+          className="text-sm text-ink-2 hover:text-ink"
+        >
+          프로젝트 {scan.project.name} · 점수 추이 보기 →
+        </Link>
+      ) : null}
       <PageHeader
         title={scan.name}
         description={`${STATUS_LABEL[scan.status]} · 파일 ${scan.fileCount}개 · 요청 ${formatDate(scan.queuedAt)}${scan.finishedAt ? ` · 완료 ${formatDate(scan.finishedAt)}` : ""}`}

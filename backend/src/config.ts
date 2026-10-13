@@ -16,8 +16,10 @@ const EnvSchema = z.object({
   JWT_SECRET: z.string().min(32, 'JWT_SECRET 은 32자 이상이어야 합니다'),
   JWT_TTL: z
     .string()
-    .regex(/^\d+[smhd]$/, 'JWT_TTL 형식 예: 30m, 2h')
-    .default('2h'),
+    .regex(/^\d+[smhd]$/, 'JWT_TTL 형식 예: 15m, 2h')
+    .default('15m'),
+  /** Refresh Token 유효 기간 (쓸 때마다 새로 발급되어 기간이 다시 시작된다) */
+  REFRESH_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(14),
   ANTHROPIC_API_KEY: z
     .string()
     .optional()
@@ -56,6 +58,7 @@ export interface Config {
   redisUrl: string;
   jwtSecret: string;
   jwtTtl: string;
+  refreshTtlDays: number;
   anthropicApiKey: string | undefined;
   aiModel: string;
   aiTimeoutMs: number;
@@ -88,6 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     redisUrl: e.REDIS_URL,
     jwtSecret: e.JWT_SECRET,
     jwtTtl: e.JWT_TTL,
+    refreshTtlDays: e.REFRESH_TTL_DAYS,
     anthropicApiKey: e.ANTHROPIC_API_KEY,
     aiModel: e.AI_MODEL,
     aiTimeoutMs: e.AI_TIMEOUT_MS,

@@ -3,6 +3,7 @@ import { type Db, withTransaction } from '../db/pool.js';
 import { AppError, notFound, validationError } from '../lib/errors.js';
 import { errorResponses, idParam, ok, paged, pageMetaSchema, pagingQuerySchema, toIso, toPaging } from '../lib/http.js';
 import type { ScanQueue } from '../pipeline/queue.js';
+import type { ScanEventHub } from '../pipeline/scan-events.js';
 import { bearerAuth } from '../plugins/auth.js';
 import { classifyFile, MAX_FILE_BYTES } from '../scanner/languages.js';
 import { ruleCodesForOwasp } from '../scanner/rules.js';
@@ -11,6 +12,7 @@ import { toVulnerabilityItem, type VulnerabilityRow, vulnerabilityItemSchema } f
 export interface ScanRouteOptions {
   db: Db;
   queue: ScanQueue;
+  events: ScanEventHub;
   uploadMaxBytes: number;
   uploadMaxFiles: number;
   scanRateLimitMax: number;
@@ -34,10 +36,13 @@ interface ScanRow {
   queued_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
+  project_id: number | null;
+  project_name: string | null;
 }
 
 const SCAN_COLUMNS = `id, name, status, stage, score, file_count, critical_count, high_count, medium_count, low_count,
-  error_message, queued_at, started_at, finished_at`;
+  error_message, queued_at, started_at, finished_at, project_id,
+  (SELECT p.name FROM projects p WHERE p.id = scans.project_id) AS project_name`;
 
 const scanSchema = {
   type: 'object',
@@ -61,6 +66,11 @@ const scanSchema = {
     queuedAt: { type: 'string', format: 'date-time' },
     startedAt: { type: ['string', 'null'], format: 'date-time' },
     finishedAt: { type: ['string', 'null'], format: 'date-time' },
+    project: {
+      type: ['object', 'null'],
+      description: '묶인 프로젝트 (추이 대시보드)',
+      properties: { id: { type: 'integer' }, name: { type: 'string' } },
+    },
   },
 } as const;
 
@@ -76,6 +86,7 @@ const toScan = (row: ScanRow) => ({
   queuedAt: toIso(row.queued_at),
   startedAt: toIso(row.started_at),
   finishedAt: toIso(row.finished_at),
+  project: row.project_id ? { id: row.project_id, name: row.project_name ?? '' } : null,
 });
 
 /** 업로드 경로 정규화: 상대 경로만 허용하고 ..·드라이브 문자·제어 문자는 거부한다. */
@@ -107,7 +118,7 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
   }
 
   // ── 코드 업로드 + 스캔 요청 (비동기) ─────────────────────
-  app.post<{ Body: { name: string; files: Array<{ path: string; content: string }> } }>(
+  app.post<{ Body: { name: string; projectName?: string; files: Array<{ path: string; content: string }> } }>(
     '/scans',
     {
       preHandler: app.authenticate,
@@ -125,6 +136,13 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
           additionalProperties: false,
           properties: {
             name: { type: 'string', minLength: 1, maxLength: 100, pattern: '\\S' },
+            projectName: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 100,
+              pattern: '\\S',
+              description: '같은 이름(대소문자 무시)의 프로젝트에 묶는다. 없으면 새로 만든다.',
+            },
             files: {
               type: 'array',
               minItems: 1,
@@ -192,9 +210,19 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
             `진행 중인 스캔이 너무 많습니다 (최대 ${opts.maxActiveScans}개). 끝난 뒤 다시 시도하세요.`,
           );
         }
+        // 프로젝트: 같은 이름(대소문자 무시)이 있으면 그 프로젝트, 없으면 새로 만든다.
+        const projectName = request.body.projectName?.trim();
+        const project = projectName
+          ? await client.query<{ id: number }>(
+              `INSERT INTO projects (user_id, name) VALUES ($1, $2)
+               ON CONFLICT (user_id, (lower(name))) DO UPDATE SET name = projects.name
+               RETURNING id`,
+              [request.userId, projectName],
+            )
+          : null;
         const { rows } = await client.query<{ id: number }>(
-          'INSERT INTO scans (user_id, name, file_count) VALUES ($1, $2, $3) RETURNING id',
-          [request.userId, request.body.name.trim(), files.length],
+          'INSERT INTO scans (user_id, name, file_count, project_id) VALUES ($1, $2, $3, $4) RETURNING id',
+          [request.userId, request.body.name.trim(), files.length, project?.rows[0]?.id ?? null],
         );
         const id = rows[0]?.id;
         if (!id) throw new Error('스캔 생성 실패');
@@ -226,7 +254,7 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
     },
   );
 
-  app.get<{ Querystring: { page?: number; size?: number; status?: string } }>(
+  app.get<{ Querystring: { page?: number; size?: number; status?: string; projectId?: number } }>(
     '/scans',
     {
       preHandler: app.authenticate,
@@ -237,7 +265,11 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
         querystring: {
           type: 'object',
           additionalProperties: false,
-          properties: { ...pagingQuerySchema, status: { type: 'string', enum: SCAN_STATUSES } },
+          properties: {
+            ...pagingQuerySchema,
+            status: { type: 'string', enum: SCAN_STATUSES },
+            projectId: { type: 'integer', minimum: 1 },
+          },
         },
         response: {
           200: { type: 'object', properties: { data: { type: 'array', items: scanSchema }, meta: pageMetaSchema } },
@@ -248,15 +280,17 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
     async (request) => {
       const paging = toPaging(request.query);
       const status = request.query.status ?? null;
-      const filter = 'user_id = $1 AND ($2::text IS NULL OR status = $2)';
+      const projectId = request.query.projectId ?? null;
+      const filter = 'user_id = $1 AND ($2::text IS NULL OR status = $2) AND ($3::bigint IS NULL OR project_id = $3)';
       const [{ rows }, count] = await Promise.all([
         db.query<ScanRow>(
-          `SELECT ${SCAN_COLUMNS} FROM scans WHERE ${filter} ORDER BY queued_at DESC, id DESC LIMIT $3 OFFSET $4`,
-          [request.userId, status, paging.size, paging.offset],
+          `SELECT ${SCAN_COLUMNS} FROM scans WHERE ${filter} ORDER BY queued_at DESC, id DESC LIMIT $4 OFFSET $5`,
+          [request.userId, status, projectId, paging.size, paging.offset],
         ),
         db.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM scans WHERE ${filter}`, [
           request.userId,
           status,
+          projectId,
         ]),
       ]);
       return paged(rows.map(toScan), { page: paging.page, size: paging.size, total: count.rows[0]?.total ?? 0 });
@@ -276,6 +310,83 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       },
     },
     async (request) => ok(toScan(await loadOwnedScan(request.params.scanId, request.userId))),
+  );
+
+  // ── 진행 상황 실시간 구독 (SSE) ─────────────────────────
+  app.get<{ Params: { scanId: number } }>(
+    '/scans/:scanId/events',
+    {
+      preHandler: app.authenticate,
+      schema: {
+        tags: ['스캔'],
+        summary: '스캔 진행 상황 실시간 구독 (SSE)',
+        description:
+          'text/event-stream 으로 status 이벤트(스캔 요약 + AI 검증 진행 done/total)를 보낸다. 완료·실패하면 마지막 이벤트를 보내고 연결을 닫는다. 브라우저 EventSource 는 Authorization 헤더를 붙일 수 없으므로 fetch 스트리밍으로 구독한다. 연결이 안 되는 환경은 GET /scans/{scanId} 폴링으로 대체한다.',
+        security: bearerAuth,
+        params: idParam('scanId'),
+        response: errorResponses(401, 404),
+      },
+    },
+    async (request, reply) => {
+      const { scanId } = request.params;
+      const userId = request.userId;
+      const first = await loadOwnedScan(scanId, userId); // 남의 스캔이면 스트림을 열기 전에 404
+
+      reply.hijack();
+      const res = reply.raw;
+      // hijack 한 응답에는 onSend 훅의 보안 헤더가 붙지 않으므로 직접 붙인다.
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Content-Type-Options': 'nosniff',
+      });
+
+      let closed = false;
+      let progress: { done: number; total: number } | null = null;
+      const write = (chunk: string) => {
+        if (!closed) res.write(chunk);
+      };
+      const publish = (row: ScanRow) => {
+        const inAi = row.status === 'RUNNING' && row.stage === 'AI';
+        write(`event: status\ndata: ${JSON.stringify({ ...toScan(row), progress: inAi ? progress : null })}\n\n`);
+        if (row.status === 'COMPLETED' || row.status === 'FAILED') close();
+      };
+      const refresh = async () => {
+        try {
+          const { rows } = await db.query<ScanRow>(`SELECT ${SCAN_COLUMNS} FROM scans WHERE id = $1 AND user_id = $2`, [
+            scanId,
+            userId,
+          ]);
+          if (rows[0]) publish(rows[0]);
+          else {
+            write('event: deleted\ndata: {}\n\n');
+            close();
+          }
+        } catch (err) {
+          request.log.warn({ err, scanId }, 'SSE 상태 조회 실패');
+        }
+      };
+      const unsubscribe = opts.events.subscribe(scanId, (event) => {
+        if (event.total !== undefined) progress = { done: event.done ?? 0, total: event.total };
+        void refresh();
+      });
+      const heartbeat = setInterval(() => write(': ping\n\n'), 15_000); // 프록시의 유휴 연결 끊김 방지
+      const fallback = setInterval(() => void refresh(), 5_000); // 알림을 놓쳐도 진행되도록
+      const maxAge = setTimeout(() => close(), 10 * 60_000); // 한 연결은 최대 10분, 클라이언트가 다시 연결
+      function close() {
+        if (closed) return;
+        closed = true;
+        unsubscribe();
+        clearInterval(heartbeat);
+        clearInterval(fallback);
+        clearTimeout(maxAge);
+        res.end();
+      }
+      request.raw.on('close', close);
+      publish(first);
+    },
   );
 
   app.delete<{ Params: { scanId: number } }>(

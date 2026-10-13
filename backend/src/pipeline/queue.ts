@@ -6,12 +6,22 @@ export const SCAN_JOB_NAME = 'scan';
 /** 실패 시 최대 3회 재시도 (총 4회 시도), 지수 백오프 */
 export const SCAN_JOB_ATTEMPTS = 4;
 
+/** 추천 재생성 작업 (같은 큐·워커가 처리) */
+export const SUGGESTION_JOB_NAME = 'suggestion';
+
 export interface ScanJobData {
   scanId: number;
 }
 
+export interface SuggestionJobData {
+  suggestionId: number;
+}
+
+export type JobData = ScanJobData | SuggestionJobData;
+
 export interface ScanQueue {
   enqueue(scanId: number): Promise<void>;
+  enqueueSuggestion(suggestionId: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -26,7 +36,7 @@ export function createRedis(url: string, forWorker = false): Redis {
 
 export function createScanQueue(redisUrl: string, name: string, prefix?: string): ScanQueue {
   const connection = createRedis(redisUrl);
-  const queue = new Queue<ScanJobData>(name, {
+  const queue = new Queue<JobData>(name, {
     connection,
     prefix,
     defaultJobOptions: {
@@ -40,6 +50,14 @@ export function createScanQueue(redisUrl: string, name: string, prefix?: string)
     async enqueue(scanId) {
       // jobId 로 같은 스캔이 큐에 두 번 들어가지 않게 한다.
       await queue.add(SCAN_JOB_NAME, { scanId }, { jobId: `scan-${scanId}` });
+    },
+    async enqueueSuggestion(suggestionId) {
+      // AI 호출은 비용이 들므로 실패해도 한 번만 재시도한다.
+      await queue.add(
+        SUGGESTION_JOB_NAME,
+        { suggestionId },
+        { jobId: `suggestion-${suggestionId}`, attempts: 2, backoff: { type: 'fixed', delay: 5_000 } },
+      );
     },
     async close() {
       await queue.close();

@@ -4,8 +4,8 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { CodeViewer } from "@/components/CodeViewer";
-import { DiffView } from "@/components/DiffView";
 import { SeverityBadge } from "@/components/Severity";
+import { SuggestionPanel } from "@/components/SuggestionPanel";
 import { Button, Card, ErrorBox, Loading } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import { RequireAuth, useApi } from "@/lib/auth";
@@ -16,34 +16,6 @@ import type {
   VulnerabilityDetail,
   VulnerabilityStatus,
 } from "@/lib/types";
-
-function SuggestionPanel({ vuln }: { vuln: VulnerabilityDetail }) {
-  if (vuln.aiVerdict === "UNVERIFIED") {
-    return (
-      <p className="text-sm text-ink-2">
-        AI 검증을 받지 못해 정적 분석 결과만 표시합니다. 아래 보안 가이드를
-        참고하세요.
-      </p>
-    );
-  }
-  if (!vuln.suggestedCode) {
-    return <p className="text-sm text-ink-2">추천 코드가 없습니다.</p>;
-  }
-  return (
-    <div className="space-y-2">
-      {vuln.suggestionStatus === "INVALID" ? (
-        <p className="text-sm text-sev-high">
-          ⚠ 추천 코드가 구문 검증을 통과하지 못했습니다: {vuln.suggestionError}
-        </p>
-      ) : (
-        <p className="text-sm text-ink-2">
-          ✓ 구문 검증을 통과한 추천 코드입니다.
-        </p>
-      )}
-      <DiffView original={vuln.codeSnippet} suggested={vuln.suggestedCode} />
-    </div>
-  );
-}
 
 function VulnerabilityView({ vulnId }: { vulnId: string }) {
   const api = useApi();
@@ -237,7 +209,7 @@ function VulnerabilityView({ vulnId }: { vulnId: string }) {
         <h2 className="mb-3 text-sm font-semibold">
           리팩토링 추천 (원본 ↔ 추천)
         </h2>
-        <SuggestionPanel vuln={vuln} />
+        <SuggestionPanel vuln={vuln} onChange={setVuln} />
       </Card>
     </>
   );

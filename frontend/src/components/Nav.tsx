@@ -6,6 +6,7 @@ import { useAuth } from "@/lib/auth";
 
 const LINKS = [
   { href: "/scans", label: "내 스캔" },
+  { href: "/projects", label: "프로젝트" },
   { href: "/scans/new", label: "새 스캔" },
   { href: "/rules", label: "보안 가이드" },
 ];
@@ -44,8 +45,8 @@ export function Nav() {
             <button
               type="button"
               className="rounded-md px-2.5 py-1.5 text-ink-2 hover:text-ink"
-              onClick={() => {
-                signOut();
+              onClick={async () => {
+                await signOut();
                 router.push("/login");
               }}
             >

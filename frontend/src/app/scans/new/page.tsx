@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { type ChangeEvent, type FormEvent, useState } from "react";
+import { type ChangeEvent, type FormEvent, useEffect, useState } from "react";
 import {
   Button,
   Card,
@@ -12,6 +12,7 @@ import {
 } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import { RequireAuth, useApi } from "@/lib/auth";
+import type { ProjectSummary } from "@/lib/types";
 import {
   buildGitignoreRules,
   isCoveredByGitignore,
@@ -19,6 +20,7 @@ import {
   isGitignoreFile,
   isRealEnvFile,
 } from "@/lib/upload-filter";
+import { type ArchiveEntry, readZip, ZIP_LIMITS, ZipError } from "@/lib/zip";
 
 // 백엔드 제한과 맞춘다 (UPLOAD_MAX_BYTES·UPLOAD_MAX_FILES, 파일당 512KB)
 const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
@@ -37,6 +39,8 @@ interface Picked {
 interface PickSummary {
   /** node_modules·빌드 산출물·미지원 형식·512KB 초과 */
   skipped: number;
+  /** zip 안의 ../·절대 경로 항목 (zip slip 시도) */
+  unsafe: string[];
   /** .gitignore 로 GitHub 에 올라가지 않는 파일 */
   gitIgnored: number;
   /** .gitignore 에 있어 자동으로 뺀 .env */
@@ -47,6 +51,7 @@ interface PickSummary {
 
 const EMPTY_SUMMARY: PickSummary = {
   skipped: 0,
+  unsafe: [],
   gitIgnored: 0,
   ignoredEnv: [],
   committedEnv: [],
@@ -128,6 +133,22 @@ function NewScanForm() {
   const [includeEnv, setIncludeEnv] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [projectNames, setProjectNames] = useState<string[]>([]);
+
+  // 기존 프로젝트 이름(자동 완성)과 "이 프로젝트 다시 스캔" 링크의 ?project= 값을 불러온다.
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.search).get("project");
+    if (fromLink) setProjectName(fromLink.slice(0, 100));
+    api<ProjectSummary[]>("/projects?size=100")
+      .then(({ data }) => setProjectNames(data.map((p) => p.name)))
+      .catch(() => undefined);
+  }, [api]);
+
+  /** 프로젝트 이름이 비어 있으면 선택한 폴더(또는 zip) 이름으로 채운다. */
+  const suggestProject = (name: string | undefined) => {
+    if (name) setProjectName((current) => current || name.slice(0, 100));
+  };
 
   // GitHub 에 올라가는지 알 수 없는 .env (물어봐야 하는 것)
   const unknownEnv =
@@ -146,31 +167,28 @@ function NewScanForm() {
       ? files
       : files.filter((f) => !unknownEnv.includes(f.path));
 
-  async function onPick(event: ChangeEvent<HTMLInputElement>) {
-    const list = Array.from(event.target.files ?? []).map((file) => ({
-      file,
-      path: (file.webkitRelativePath || file.name).replace(/\\/g, "/"),
-    }));
+  /** 폴더·파일 선택과 zip 이 함께 쓰는 걸러 내기: .gitignore·의존성·미지원 형식·512KB 초과 */
+  async function pickEntries(
+    list: ArchiveEntry[],
+    extra: Pick<PickSummary, "skipped" | "unsafe"> = { skipped: 0, unsafe: [] },
+  ) {
     // 1) 선택한 폴더 안의 .gitignore 를 먼저 읽는다 (의존성 폴더 안의 것은 제외)
     const rules = buildGitignoreRules(
       await Promise.all(
         list
           .filter(({ path }) => isGitignoreFile(path) && !SKIP_DIRS.test(path))
-          .map(async ({ file, path }) => ({
-            path,
-            content: await file.text(),
-          })),
+          .map(async ({ path, text }) => ({ path, content: await text() })),
       ),
     );
     // 2) GitHub 에 올라가지 않는 파일·의존성·미지원 형식을 걸러 낸다
     const picked: Picked[] = [];
     const next: PickSummary = {
-      skipped: 0,
-      gitIgnored: 0,
+      ...EMPTY_SUMMARY,
+      ...extra,
       ignoredEnv: [],
       committedEnv: [],
     };
-    for (const { file, path } of list) {
+    for (const { path, size, text } of list) {
       if (SKIP_DIRS.test(path)) {
         next.skipped++;
         continue;
@@ -180,11 +198,11 @@ function NewScanForm() {
         if (isRealEnvFile(path)) next.ignoredEnv.push(path);
         continue;
       }
-      if (!SUPPORTED.test(path) || file.size > MAX_FILE_BYTES) {
-        next.skipped++;
+      if (!SUPPORTED.test(path) || size > MAX_FILE_BYTES) {
+        if (!isGitignoreFile(path)) next.skipped++;
         continue;
       }
-      picked.push({ path, content: await file.text() });
+      picked.push({ path, content: await text() });
       if (isRealEnvFile(path) && isCoveredByGitignore(path, rules)) {
         next.committedEnv.push(path);
       }
@@ -193,6 +211,46 @@ function NewScanForm() {
     setSummary(next);
     setIncludeEnv(false);
     setError(null);
+  }
+
+  async function onPick(event: ChangeEvent<HTMLInputElement>) {
+    const list = Array.from(event.target.files ?? []).map((file) => ({
+      path: (file.webkitRelativePath || file.name).replace(/\\/g, "/"),
+      size: file.size,
+      text: () => file.text(),
+    }));
+    await pickEntries(list);
+    // 폴더 선택이면 경로 첫 단계가 폴더 이름이다
+    const root = list[0]?.path.split("/");
+    if (root && root.length > 1) suggestProject(root[0]);
+  }
+
+  async function onPickZip(event: ChangeEvent<HTMLInputElement>) {
+    const zip = event.target.files?.[0];
+    event.target.value = ""; // 같은 파일을 다시 골라도 onChange 가 오도록
+    if (!zip) return;
+    if (zip.size > ZIP_LIMITS.maxZipBytes) {
+      setError("zip 파일은 20MB 까지 올릴 수 있습니다");
+      return;
+    }
+    try {
+      // 점검 대상(지원 형식·512KB 이하)과 .gitignore 만 풀고 나머지는 압축을 풀지 않는다
+      const { entries, skipped, unsafe } = await readZip(
+        new Uint8Array(await zip.arrayBuffer()),
+        (path, size) =>
+          !SKIP_DIRS.test(path) &&
+          size <= MAX_FILE_BYTES &&
+          (SUPPORTED.test(path) || isGitignoreFile(path)),
+      );
+      await pickEntries(entries, { skipped, unsafe });
+      suggestProject(zip.name.replace(/\.zip$/i, ""));
+    } catch (e) {
+      setFiles([]);
+      setSummary(EMPTY_SUMMARY);
+      setError(
+        e instanceof ZipError ? e.message : "zip 파일을 읽을 수 없습니다",
+      );
+    }
   }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -240,7 +298,11 @@ function NewScanForm() {
     try {
       const { data } = await api<{ id: number; status: string }>("/scans", {
         method: "POST",
-        body: { name: name || "이름 없는 스캔", files: payload },
+        body: {
+          name: name || "이름 없는 스캔",
+          ...(projectName.trim() ? { projectName: projectName.trim() } : {}),
+          files: payload,
+        },
       });
       router.push(`/scans/${data.id}`);
     } catch (e) {
@@ -266,6 +328,26 @@ function NewScanForm() {
               placeholder="예: 해커톤 백엔드"
               className={inputClass}
             />
+          </Field>
+          <Field
+            label="프로젝트 (선택)"
+            hint="같은 프로젝트 이름으로 올린 스캔끼리 묶여 점수 추이를 볼 수 있습니다"
+          >
+            <input
+              name="projectName"
+              value={projectName}
+              onChange={(e) => setProjectName(e.target.value)}
+              maxLength={100}
+              autoComplete="off"
+              list="project-names"
+              placeholder="예: my-shop"
+              className={inputClass}
+            />
+            <datalist id="project-names">
+              {projectNames.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
           </Field>
 
           <div
@@ -322,10 +404,21 @@ function NewScanForm() {
                     onChange={onPick}
                   />
                 </label>
+                <label className="cursor-pointer rounded-md border border-dashed border-line px-4 py-6 text-center text-sm text-ink-2 hover:bg-plane">
+                  zip 파일 선택
+                  <input
+                    type="file"
+                    name="zip"
+                    accept=".zip,application/zip"
+                    className="sr-only"
+                    onChange={onPickZip}
+                  />
+                </label>
               </div>
               <p className="text-xs text-muted">
-                폴더를 선택하면 .gitignore 를 읽어 GitHub에 올라가지 않는 파일은
-                자동으로 제외합니다.
+                폴더나 zip 을 선택하면 .gitignore 를 읽어 GitHub에 올라가지 않는
+                파일은 자동으로 제외합니다. zip 은 브라우저에서 풀어 점검할
+                파일만 보냅니다.
               </p>
               <p className="text-sm text-ink-2">
                 {files.length || summary.gitIgnored
@@ -341,6 +434,12 @@ function NewScanForm() {
                   ? ` · .env ${unknownEnv.length}개 제외 (아래 확인)`
                   : ""}
               </p>
+              {summary.unsafe.length ? (
+                <p role="alert" className="text-sm text-sev-high">
+                  ⚠ zip 안에 폴더 밖을 가리키는 위험한 경로가 있어 제외했습니다
+                  (zip slip): {listPaths(summary.unsafe)}
+                </p>
+              ) : null}
               {summary.ignoredEnv.length ? (
                 <p className="text-sm text-ink-2">
                   ✓ .env 파일({listPaths(summary.ignoredEnv)})은 .gitignore 에

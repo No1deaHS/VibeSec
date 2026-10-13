@@ -35,6 +35,38 @@ export interface Scan {
   queuedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  /** SSE 로만 오는 AI 검증 진행 (끝난 수 / 전체) */
+  progress?: { done: number; total: number } | null;
+  /** 묶인 프로젝트 (추이 대시보드) */
+  project?: { id: number; name: string } | null;
+}
+
+export interface ProjectSummary {
+  id: number;
+  name: string;
+  createdAt: string;
+  scanCount: number;
+  lastScannedAt: string | null;
+  latestScore: number | null;
+  previousScore: number | null;
+  /** 최근 완료 스캔 점수 (오래된 순) */
+  recentScores: number[];
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  trend: Array<{
+    scanId: number;
+    name: string;
+    score: number;
+    counts: SeverityCounts;
+    finishedAt: string;
+  }>;
+  ruleChanges: Array<{
+    ruleCode: string;
+    ruleName: string;
+    latest: number;
+    previous: number;
+  }>;
 }
 
 export interface ScanFile {
@@ -94,6 +126,9 @@ export interface VulnerabilityDetail extends VulnerabilityItem {
   aiModel: string | null;
   suggestedCode: string | null;
   suggestionError: string | null;
+  /** 지금 보여 주는 추천 버전 / 채택 여부를 기록한 버전 */
+  suggestionVersion: number | null;
+  adoptedVersion: number | null;
   feedbackAt: string | null;
   createdAt: string;
   rule: {
@@ -104,6 +139,24 @@ export interface VulnerabilityDetail extends VulnerabilityItem {
     cwe: string;
     description: string;
   };
+}
+
+/** 추천 버전 상태: 만드는 중(PENDING)·생성 실패(FAILED) 포함 */
+export type SuggestionVersionStatus = SuggestionStatus | "PENDING" | "FAILED";
+
+/** 추천 코드 한 버전 (1번은 스캔 때 만든 추천, 2번부터 다시 만든 추천) */
+export interface Suggestion {
+  version: number;
+  status: SuggestionVersionStatus;
+  code: string | null;
+  explanation: string | null;
+  error: string | null;
+  model: string | null;
+  hint: string | null;
+  current: boolean;
+  adopted: boolean;
+  createdAt: string;
+  finishedAt: string | null;
 }
 
 export interface Rule {

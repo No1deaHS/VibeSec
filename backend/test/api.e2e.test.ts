@@ -2,14 +2,17 @@
  * 코드 업로드 → 보안 스캔(실제 BullMQ 워커) → 결과 조회 → 피드백 → 지표 까지 end-to-end 검증.
  * PostgreSQL(테스트 DB)·Redis 는 실제 인스턴스를 쓰고 AI 만 가짜 클라이언트로 바꾼다.
  */
+import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { BENCHMARK_CASES } from '../src/benchmark/cases.js';
 import type { Config } from '../src/config.js';
 import type { Db } from '../src/db/pool.js';
+import { JwtService } from '../src/lib/jwt.js';
 import { AiVerifier } from '../src/pipeline/ai-verifier.js';
 import { createScanQueue, type ScanQueue } from '../src/pipeline/queue.js';
+import { notifyScan, ScanEventHub } from '../src/pipeline/scan-events.js';
 import { createScanWorker, type ScanWorkerHandle } from '../src/pipeline/scan-worker.js';
 import { RULES } from '../src/scanner/rules.js';
 import {
@@ -96,7 +99,8 @@ let owner: TestUser;
 let other: TestUser;
 
 beforeAll(async () => {
-  config = testConfig();
+  // API 는 키가 있는지만 본다 (실제 호출은 워커의 가짜 AI 가 받는다)
+  config = testConfig({ anthropicApiKey: 'test-key-not-used' });
   db = await createTestDb(config);
   await resetDb(db);
   queue = createScanQueue(config.redisUrl, config.queueName, TEST_PREFIX);
@@ -140,7 +144,10 @@ describe('인증', () => {
       payload: { email: owner.email, password: owner.password },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json().data).toMatchObject({ tokenType: 'Bearer', expiresIn: 7200 });
+    expect(res.json().data).toMatchObject({
+      tokenType: 'Bearer',
+      expiresIn: new JwtService(config.jwtSecret, config.jwtTtl).expiresInSeconds,
+    });
   });
 
   it('틀린 비밀번호와 없는 계정은 같은 오류를 돌려준다', async () => {
@@ -179,6 +186,87 @@ describe('인증', () => {
     expect(forged.statusCode).toBe(401);
     const me = await app.inject({ method: 'GET', url: '/api/v1/users/me', headers: auth(owner) });
     expect(me.json().data).toMatchObject({ id: owner.id, email: owner.email });
+  });
+});
+
+describe('Refresh Token', () => {
+  type InjectResponse = Awaited<ReturnType<FastifyInstance['inject']>>;
+  const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+  const refreshCookie = (res: InjectResponse) => res.cookies.find((c) => c.name === 'vibesec_rt');
+  const login = async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: owner.email, password: owner.password },
+    });
+    return refreshCookie(res)?.value ?? '';
+  };
+  const refresh = (token?: string) =>
+    app.inject({ method: 'POST', url: '/api/v1/auth/refresh', cookies: token ? { vibesec_rt: token } : {} });
+
+  it('로그인하면 httpOnly·SameSite=Strict 쿠키로 주고, DB 에는 해시만 저장한다', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: owner.email, password: owner.password },
+    });
+    const cookie = refreshCookie(res);
+    expect(cookie).toMatchObject({
+      httpOnly: true,
+      sameSite: 'Strict',
+      path: '/api/v1/auth',
+      maxAge: config.refreshTtlDays * 86_400,
+    });
+    const { rows } = await db.query('SELECT token_hash FROM refresh_tokens WHERE token_hash = $1', [
+      sha256(cookie?.value ?? ''),
+    ]);
+    expect(rows).toHaveLength(1);
+    const raw = await db.query('SELECT 1 FROM refresh_tokens WHERE token_hash = $1', [cookie?.value]);
+    expect(raw.rows).toHaveLength(0);
+  });
+
+  it('갱신하면 새 Access Token 과 새 Refresh Token 을 주고, 새 Access Token 으로 API 를 쓸 수 있다', async () => {
+    const first = await login();
+    const res = await refresh(first);
+    expect(res.statusCode).toBe(200);
+    const next = refreshCookie(res)?.value;
+    expect(next).toBeTruthy();
+    expect(next).not.toBe(first);
+    const me = await app.inject({
+      method: 'GET',
+      url: '/api/v1/users/me',
+      headers: { authorization: `Bearer ${res.json().data.accessToken}` },
+    });
+    expect(me.json().data).toMatchObject({ id: owner.id });
+  });
+
+  it('교체된 토큰은 유예 시간 안에는 Access Token 만 다시 주고, 그 뒤 재사용되면 그 로그인의 토큰을 모두 폐기한다', async () => {
+    const first = await login();
+    const rotated = refreshCookie(await refresh(first))?.value ?? '';
+
+    const concurrent = await refresh(first); // 다른 탭이 거의 동시에 갱신
+    expect(concurrent.statusCode).toBe(200);
+    expect(refreshCookie(concurrent)).toBeUndefined(); // 쿠키는 이미 새 토큰
+
+    // 유예 시간이 지난 뒤 옛 토큰이 다시 오면 탈취로 본다
+    await db.query(`UPDATE refresh_tokens SET used_at = now() - interval '1 minute' WHERE token_hash = $1`, [
+      sha256(first),
+    ]);
+    const reused = await refresh(first);
+    expect(reused.statusCode).toBe(401);
+    expect(refreshCookie(reused)?.value).toBe(''); // 쿠키 삭제
+    expect((await refresh(rotated)).statusCode).toBe(401); // 같은 로그인의 새 토큰도 폐기
+  });
+
+  it('로그아웃하면 그 로그인의 토큰을 폐기하고 쿠키를 지운다. 쿠키 없이 갱신하면 401', async () => {
+    const token = await login();
+    const other = await login(); // 다른 브라우저 로그인은 유지돼야 한다
+    const out = await app.inject({ method: 'POST', url: '/api/v1/auth/logout', cookies: { vibesec_rt: token } });
+    expect(out.statusCode).toBe(204);
+    expect(refreshCookie(out)?.value).toBe('');
+    expect((await refresh(token)).statusCode).toBe(401);
+    expect((await refresh(other)).statusCode).toBe(200);
+    expect((await refresh()).statusCode).toBe(401);
   });
 });
 
@@ -468,6 +556,233 @@ describe('업로드 검증', () => {
   });
 });
 
+describe('추천 재생성·버전 관리', () => {
+  let vulnId: number;
+
+  const listSuggestions = async (user = owner) =>
+    (
+      await app.inject({ method: 'GET', url: `/api/v1/vulnerabilities/${vulnId}/suggestions`, headers: auth(user) })
+    ).json().data as Array<{
+      version: number;
+      status: string;
+      code: string | null;
+      current: boolean;
+      adopted: boolean;
+    }>;
+  const regenerate = (payload: object = {}, user = owner) =>
+    app.inject({
+      method: 'POST',
+      url: `/api/v1/vulnerabilities/${vulnId}/suggestions`,
+      headers: auth(user),
+      payload,
+    });
+  /** 최신 버전이 PENDING 을 벗어날 때까지 기다린다 (워커가 채움) */
+  async function waitForLatest() {
+    for (let i = 0; i < 100; i++) {
+      const [latest] = await listSuggestions();
+      if (latest && latest.status !== 'PENDING') return latest;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('추천 재생성이 끝나지 않았습니다');
+  }
+
+  beforeAll(async () => {
+    const upload = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: '추천 재생성', files: FILES.slice(0, 1) },
+    });
+    const scanId = upload.json().data.id;
+    await waitForScan(app, owner, scanId);
+    const list = await app.inject({
+      method: 'GET',
+      url: `/api/v1/scans/${scanId}/vulnerabilities`,
+      headers: auth(owner),
+    });
+    vulnId = list.json().data.find((v: { ruleCode: string }) => v.ruleCode === 'VS-SQLI').id;
+  });
+
+  it('스캔 때 만든 추천이 1번 버전으로 남는다', async () => {
+    expect(await listSuggestions()).toEqual([
+      expect.objectContaining({ version: 1, status: 'VALID', current: true, adopted: false }),
+    ]);
+  });
+
+  it('다시 만들면 202 + PENDING 을 응답하고, 워커가 이전 추천·요청 방향을 함께 보내 2번 버전을 만든다', async () => {
+    const res = await regenerate({ hint: '  ORM 없이\n파라미터 바인딩으로  ' });
+    expect(res.statusCode).toBe(202);
+    expect(res.headers.location).toBe(`/api/v1/vulnerabilities/${vulnId}/suggestions`);
+    expect(res.json().data).toMatchObject({ version: 2, status: 'PENDING', hint: 'ORM 없이 파라미터 바인딩으로' });
+
+    expect(await waitForLatest()).toMatchObject({ version: 2, status: 'VALID', current: true });
+    const prompt = fakeAi.requests.at(-1)?.prompt ?? '';
+    expect(prompt).toContain('이전에 제안한 수정 코드');
+    expect(prompt).toContain('사용자가 바라는 수정 방향: ORM 없이 파라미터 바인딩으로');
+    const detail = await app.inject({ method: 'GET', url: `/api/v1/vulnerabilities/${vulnId}`, headers: auth(owner) });
+    expect(detail.json().data).toMatchObject({ suggestionVersion: 2, suggestionStatus: 'VALID' });
+  });
+
+  it('보여 줄 버전을 고르고 채택하면 채택한 버전 번호가 남는다', async () => {
+    const res = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/vulnerabilities/${vulnId}`,
+      headers: auth(owner),
+      payload: { suggestionVersion: 1, adoption: 'ACCEPTED' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toMatchObject({ suggestionVersion: 1, adoption: 'ACCEPTED', adoptedVersion: 1 });
+    const versions = await listSuggestions();
+    expect(versions.find((v) => v.version === 1)).toMatchObject({ current: true, adopted: true });
+    const missing = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/vulnerabilities/${vulnId}`,
+      headers: auth(owner),
+      payload: { suggestionVersion: 9 },
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+
+  it('만드는 중이면 409, 남의 취약점은 404, 최대 5개를 넘으면 409', async () => {
+    await db.query(`INSERT INTO suggestions (vulnerability_id, version, status) VALUES ($1, 99, 'PENDING')`, [vulnId]);
+    expect((await regenerate()).statusCode).toBe(409);
+    await db.query('DELETE FROM suggestions WHERE vulnerability_id = $1 AND version = 99', [vulnId]);
+
+    expect((await regenerate({}, other)).statusCode).toBe(404);
+    expect(
+      (await app.inject({ method: 'GET', url: `/api/v1/vulnerabilities/${vulnId}/suggestions`, headers: auth(other) }))
+        .statusCode,
+    ).toBe(404);
+
+    for (let version = 3; version <= 5; version++) {
+      expect((await regenerate()).statusCode).toBe(202);
+      expect(await waitForLatest()).toMatchObject({ version });
+    }
+    const over = await regenerate();
+    expect(over.statusCode).toBe(409);
+    expect(over.json().error.message).toContain('최대 5개');
+  });
+
+  it('AI 가 설정되지 않은 서버는 409 로 알린다', async () => {
+    const noAi = await buildApp({ config: { ...config, anthropicApiKey: undefined }, db, queue });
+    const res = await noAi.inject({
+      method: 'POST',
+      url: `/api/v1/vulnerabilities/${vulnId}/suggestions`,
+      headers: auth(owner),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(409);
+    await noAi.close();
+  });
+});
+
+describe('프로젝트 추이', () => {
+  let projectId: number;
+
+  const uploadInto = async (projectName: string, files: typeof FILES) => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: `추이 ${projectName}`, projectName, files },
+    });
+    expect(res.statusCode).toBe(202);
+    const scanId: number = res.json().data.id;
+    await waitForScan(app, owner, scanId);
+    return scanId;
+  };
+
+  it('같은 이름(대소문자 무시)으로 올리면 한 프로젝트로 묶이고, 목록에 최근 점수와 변화가 나온다', async () => {
+    await uploadInto('Demo App', FILES); // 70점
+    const second = await uploadInto('demo app', FILES.slice(2, 3)); // eval 하나만 남음 → 95점
+
+    const list = await app.inject({ method: 'GET', url: '/api/v1/projects', headers: auth(owner) });
+    const project = list.json().data.find((p: { name: string }) => p.name === 'Demo App');
+    expect(project).toMatchObject({ scanCount: 2, latestScore: 95, previousScore: 70, recentScores: [70, 95] });
+    projectId = project.id;
+
+    const scan = await app.inject({ method: 'GET', url: `/api/v1/scans/${second}`, headers: auth(owner) });
+    expect(scan.json().data.project).toEqual({ id: projectId, name: 'Demo App' });
+    const filtered = await app.inject({
+      method: 'GET',
+      url: `/api/v1/scans?projectId=${projectId}`,
+      headers: auth(owner),
+    });
+    expect(filtered.json().meta.total).toBe(2);
+  });
+
+  it('상세는 오래된 순 점수·심각도와 직전 스캔 대비 규칙별 변화를 준다', async () => {
+    const res = await app.inject({ method: 'GET', url: `/api/v1/projects/${projectId}`, headers: auth(owner) });
+    const data = res.json().data;
+    expect(data.trend.map((t: { score: number }) => t.score)).toEqual([70, 95]);
+    expect(data.trend[1].counts).toEqual({ critical: 0, high: 1, medium: 0, low: 0 });
+    expect(data.ruleChanges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ruleCode: 'VS-EVAL', latest: 1, previous: 1 }),
+        expect.objectContaining({ ruleCode: 'VS-SQLI', ruleName: 'SQL Injection', latest: 0, previous: 1 }),
+      ]),
+    );
+  });
+
+  it('남의 프로젝트는 404', async () => {
+    const res = await app.inject({ method: 'GET', url: `/api/v1/projects/${projectId}`, headers: auth(other) });
+    expect(res.statusCode).toBe(404);
+    const list = await app.inject({ method: 'GET', url: '/api/v1/projects', headers: auth(other) });
+    expect(list.json().data).toEqual([]);
+  });
+});
+
+describe('실시간 진행 (SSE)', () => {
+  /** text/event-stream 본문에서 status 이벤트의 data 만 꺼낸다 */
+  const statusEvents = (body: string) =>
+    body
+      .split('\n\n')
+      .filter((block) => block.startsWith('event: status'))
+      .map((block) => JSON.parse(block.slice(block.indexOf('data: ') + 6)));
+
+  it('워커 진행을 status 이벤트로 보내고, 완료하면 마지막 이벤트 뒤 연결을 닫는다', async () => {
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const upload = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'SSE 확인', files: FILES },
+    });
+    const scanId = upload.json().data.id;
+    const res = await fetch(`${address}/api/v1/scans/${scanId}/events`, { headers: auth(owner) });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    // 서버가 완료 뒤 연결을 닫아야 text() 가 끝난다
+    const events = statusEvents(await res.text());
+    expect(events.at(-1)).toMatchObject({ id: scanId, status: 'COMPLETED', score: 70, progress: null });
+  });
+
+  it('남의 스캔은 스트림을 열기 전에 404, 토큰이 없으면 401', async () => {
+    const upload = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'SSE 권한', files: FILES.slice(2, 3) },
+    });
+    const scanId = upload.json().data.id;
+    const forbidden = await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/events`, headers: auth(other) });
+    expect(forbidden.statusCode).toBe(404);
+    expect(forbidden.json().error.code).toBe('NOT_FOUND');
+    const anonymous = await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/events` });
+    expect(anonymous.statusCode).toBe(401);
+  });
+
+  it('워커의 pg_notify 알림이 LISTEN 구독자에게 전달된다', async () => {
+    const hub = new ScanEventHub(db);
+    await hub.ready();
+    const received = new Promise((resolve) => hub.subscribe(999_001, resolve));
+    await notifyScan(db, { scanId: 999_001, done: 1, total: 3 });
+    await expect(received).resolves.toEqual({ scanId: 999_001, done: 1, total: 3 });
+    await hub.close();
+  });
+});
+
 describe('공통 규격', () => {
   it('없는 경로도 공통 오류 형식으로 응답한다', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/nope' });
@@ -491,9 +806,21 @@ describe('공통 규격', () => {
     expect((await app.inject({ method: 'GET', url: '/api/v1/rules/VS-NOPE' })).statusCode).toBe(404);
   });
 
-  it('OpenAPI 문서에 API 15개가 등재된다', async () => {
+  it('OpenAPI 문서에 MVP API 15개와 2차 범위 API 가 등재된다', async () => {
     const spec = (await app.inject({ method: 'GET', url: '/docs/json' })).json();
-    const operations = Object.values(spec.paths as Record<string, object>).flatMap((methods) => Object.keys(methods));
-    expect(operations).toHaveLength(15);
+    const operations = Object.entries(spec.paths as Record<string, object>).flatMap(([path, methods]) =>
+      Object.keys(methods).map((method) => `${method.toUpperCase()} ${path}`),
+    );
+    const secondPhase = [
+      'POST /api/v1/auth/refresh',
+      'POST /api/v1/auth/logout',
+      'GET /api/v1/scans/{scanId}/events',
+      'GET /api/v1/vulnerabilities/{vulnId}/suggestions',
+      'POST /api/v1/vulnerabilities/{vulnId}/suggestions',
+      'GET /api/v1/projects',
+      'GET /api/v1/projects/{projectId}',
+    ];
+    expect(operations).toEqual(expect.arrayContaining(secondPhase));
+    expect(operations).toHaveLength(15 + secondPhase.length);
   });
 });

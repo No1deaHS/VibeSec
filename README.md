@@ -9,7 +9,17 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 14종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
 | F2. 결과 조회 | 보안 점수·심각도 분포, 취약점 목록·필터, 코드 하이라이팅, 원본↔추천 코드 비교, 채택/오탐 신고 피드백 |
 
-2차 범위(미구현): GitHub OAuth·Webhook·PR 스캔/코멘트, 프로젝트 단위 추이 대시보드, SSE 실시간 진행, 추천 재생성·버전 관리, Refresh Token, zip 업로드.
+**2차 범위 (구현)**
+
+| 기능 | 내용 |
+|---|---|
+| zip 업로드 | 브라우저에서 풀어 기존 업로드 형식으로 전송 (서버는 압축을 풀지 않음). 항목 수·총량 제한(압축 폭탄), `../`·절대 경로 항목 제외(zip slip), `.gitignore`·`.env` 처리 동일 |
+| SSE 실시간 진행 | 워커가 단계마다 PostgreSQL `NOTIFY` → API 가 `LISTEN` 해 `GET /scans/{id}/events` 로 전달 (AI 검증 진행 n/전체 포함). 끊기면 폴링으로 대체 |
+| 추천 재생성·버전 관리 | 이전 추천과 다른 대안을 AI 로 다시 만들기(원하는 수정 방향 입력 가능), 버전별 보기·선택, 채택한 버전 기록. 취약점마다 최대 5개 |
+| Refresh Token | httpOnly·SameSite=Strict 쿠키, 쓸 때마다 교체, 재사용 감지 시 그 로그인 전체 폐기. Access Token 은 15분·메모리 보관 |
+| 프로젝트 추이 대시보드 | 같은 프로젝트 이름의 스캔을 묶어 점수 추이 그래프·직전 대비 규칙별 변화 |
+
+미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
 
 ---
 
@@ -27,7 +37,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 |---|---|
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
-| `backend/src/routes` | REST API 15개 (+ `/health`) |
+| `backend/src/routes` | REST API: MVP 15개 + 2차 범위 7개 (+ `/health`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 192건) |
 | `frontend/src` | Next.js App Router 화면 |
 
@@ -86,6 +96,20 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | 14 | GET | `/rules/{ruleCode}` | 개선 가이드 (Markdown) | - |
 | 15 | GET | `/metrics` | 탐지 정확도·채택률·오탐 신고율·스캔 완료율 | JWT |
 
+**2차 범위 API (7개)**
+
+| Method | Path | 기능 | 인증 |
+|---|---|---|---|
+| POST | `/auth/refresh` | Refresh Token 쿠키로 Access Token 갱신 (토큰 교체·재사용 감지) | 쿠키 |
+| POST | `/auth/logout` | 이 로그인의 Refresh Token 폐기·쿠키 삭제 → **204** | 쿠키 |
+| GET | `/scans/{scanId}/events` | 진행 상황 SSE (`text/event-stream`, fetch 스트리밍으로 구독) | JWT |
+| GET | `/vulnerabilities/{vulnId}/suggestions` | 추천 버전 목록 (재생성 진행 폴링 대상) | JWT |
+| POST | `/vulnerabilities/{vulnId}/suggestions` | 추천 다시 만들기 (`hint` 선택) → **202** + `Location` | JWT |
+| GET | `/projects` | 프로젝트 목록 (최근 점수·변화·미니 추이) | JWT |
+| GET | `/projects/{projectId}` | 점수 추이·직전 대비 규칙별 변화 | JWT |
+
+기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트), `GET /scans` 에 `projectId` 필터, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전).
+
 **공통 규칙**
 - 경로는 복수 명사, 상태 변경은 `PATCH`, JSON 필드는 camelCase, 시간은 ISO-8601(UTC)
 - 성공 `{ "data": … }` / 목록 `{ "data": [ … ], "meta": { "page", "size", "total" } }`
@@ -104,7 +128,15 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | `scan_files` | 워커 입력 + 하이라이팅 원문 + 파일별 분석/스킵 사유. 분석이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 `SOURCE_RETENTION_DAYS`(기본 7일) 후 자동 삭제 |
 | `vulnerabilities` | 탐지 결과 + AI 판정 + 추천 코드 + 사용자 피드백(오탐 신고·채택) |
 
-탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql`
+2차 범위에서 추가한 테이블:
+
+| 테이블 | 존재 이유 |
+|---|---|
+| `suggestions` | 추천 코드 버전 이력 (1번 = 스캔 때 추천). `vulnerabilities.suggestion_version`·`adopted_version` 이 지금 보여 주는 버전·채택한 버전을 가리킴 |
+| `refresh_tokens` | Refresh Token 해시(원문 미저장)·로그인 묶음(family)·교체·폐기 기록. 만료 하루 뒤 정리 |
+| `projects` | 같은 코드베이스의 스캔 묶음 (`scans.project_id`). 이름은 사용자별로 대소문자 무시 고유 |
+
+탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `004_projects.sql` (서버·워커 시작 시 자동 적용)
 
 ---
 
@@ -203,7 +235,7 @@ npm run lint && npm run typecheck
 ## 보안 설계 메모
 
 - 비밀번호: scrypt(N=2^15, 솔트) · 로그인 실패 시 계정 존재 여부와 무관하게 같은 응답·시간
-- JWT: HS256 고정, 발급자·대상 검증, 기본 만료 2시간 (토큰은 sessionStorage, Refresh Token 은 2차)
+- JWT: HS256 고정, 발급자·대상 검증, 기본 만료 15분. Access Token 은 메모리에만 두고, Refresh Token(무작위 32바이트, DB 에는 SHA-256 해시만)은 `httpOnly`·`SameSite=Strict`·`Path=/api/v1/auth` 쿠키(운영은 `Secure`)로 준다. 쓸 때마다 교체하고, 이미 교체된 토큰이 30초 유예 뒤 다시 오면 탈취로 보고 그 로그인 묶음을 모두 폐기
 - 업로드: 경로 정규화(`..`·드라이브 경로·제어 문자 거부), 5MB·300파일·파일당 512KB 제한, 바이너리 제외
 - 폴더 업로드 시 선택한 폴더의 `.gitignore`(하위 폴더 것 포함)를 브라우저에서 읽어 **GitHub에 올라가지 않는 파일은 자동 제외** — 실제로 커밋되는 파일만 점검한다
 - 실제 `.env` 파일(`.env.example` 등 견본 제외): `.gitignore` 에 있으면 자동 제외, `.gitignore` 에 없으면 GitHub에 올라가는 파일이므로 **점검에 포함하고 유출 경고**, 판단할 `.gitignore` 가 없으면 "GitHub에도 올라가는 파일인가요?"를 묻고 기본 제외
