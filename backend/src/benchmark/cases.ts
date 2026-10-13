@@ -3,7 +3,9 @@
  * + 실제 프로젝트에서 놓쳤던 HTML 인라인 스크립트 XSS 사례 (취약 2 + 안전 2)
  * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4)
  * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9)
- * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2) = 169 케이스.
+ * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2)
+ * + DVNA 에서 드러난 유형: EJS 출력·서명 키 고정·mathjs.eval (취약 4 + 안전 3)
+ * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1) = 192 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -635,6 +637,85 @@ const nunjucks = require('nunjucks');
 nunjucks.configure('views', { autoescape: true, express: app });`,
   ),
 
+  // EJS 템플릿: <%- %> 는 이스케이프 없이 출력, <script> 안의 템플릿 태그는 지우고 분석
+  v(
+    'VS-XSS',
+    14,
+    'views/app/products.ejs',
+    `
+<%- include('../common/head') %>
+<p>검색어: <%- output.searchTerm %></p>`,
+  ),
+  v(
+    'VS-XSS',
+    15,
+    'views/app/adminusers.ejs',
+    `
+<table id="users"></table>
+<script>
+  var api = '<%= baseUrl %>/app/admin/usersapi';
+  function render(users) {
+    for (var i = 0; i < users.length; i++) {
+      var row = document.getElementById("users").insertRow(i);
+      row.insertCell(0).innerHTML = users[i].name;
+    }
+  }
+</script>`,
+  ),
+  // 다른 템플릿 엔진의 원문 출력: Handlebars {{{ }}}, Pug !{}·!=, Nunjucks·swig | safe
+  v(
+    'VS-XSS',
+    16,
+    'views/profile.hbs',
+    `
+<h1>{{user.name}}</h1>
+<div class="bio">{{{user.bio}}}</div>`,
+  ),
+  v(
+    'VS-XSS',
+    17,
+    'views/post.pug',
+    `
+article
+  h1= post.title
+  div.content!= post.html
+  p 작성자: !{post.author}`,
+  ),
+  v(
+    'VS-XSS',
+    18,
+    'views/comment.njk',
+    `
+<ul>{% for c in comments %}<li>{{ c.text | safe }}</li>{% endfor %}</ul>`,
+  ),
+  s(
+    'VS-XSS',
+    15,
+    'views/layouts/main.hbs',
+    `
+<html><body>{{> header}}{{{body}}}<footer>{{year}}</footer></body></html>`,
+  ),
+  s(
+    'VS-XSS',
+    16,
+    'views/post.pug',
+    `
+article
+  h1= post.title
+  p 작성자: #{post.author}
+  - if (post.likes != 0)
+    span= post.likes`,
+  ),
+  s(
+    'VS-XSS',
+    14,
+    'views/app/products.ejs',
+    `
+<%- include('../common/head') %>
+<p>검색어: <%= output.searchTerm %></p>
+<main><%- body %></main>`,
+  ),
+
   // ── VS-SECRET ────────────────────────────────────────────
   v(
     'VS-SECRET',
@@ -748,6 +829,24 @@ it('관리자로 로그인한다', async () => {
   "MANDATORY_PASSWORD": "กรุณาระบุรหัสผ่าน",
   "LABEL_TWO_FACTOR_AUTH_TOKEN": "2FA-token"
 }`,
+  ),
+
+  // 서명 키 자리의 고정 문자열: 시크릿처럼 안 보이는 예제 값('keyboard cat')도 위조에 쓰인다
+  v(
+    'VS-SECRET',
+    7,
+    'server.js',
+    `
+const session = require('express-session');
+app.use(session({ secret: 'keyboard cat', resave: true, saveUninitialized: true }));`,
+  ),
+  s(
+    'VS-SECRET',
+    8,
+    'server.js',
+    `
+const session = require('express-session');
+app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false }));`,
   ),
 
   // ── VS-PATH ──────────────────────────────────────────────
@@ -1733,5 +1832,143 @@ router.post('/report', (req, res) => {
     `
 const safeEval = require('safe-eval');
 const DEFAULT_LIMIT = safeEval('60 * 60 * 24');`,
+  ),
+  // 숫자·고정 연산자로만 만든 식은 외부 입력이 없다 (캡차 문제 생성)
+  s(
+    'VS-EVAL',
+    9,
+    'routes/captcha.ts',
+    `
+export const captcha = () => (req: Request, res: Response) => {
+  const operators = ['*', '+', '-'];
+  const first = Math.floor(Math.random() * 10 + 1);
+  const second = Math.floor(Math.random() * 10 + 1);
+  const operator = operators[Math.floor(Math.random() * 3)];
+  const expression = first.toString() + operator + second.toString();
+  res.json({ question: expression, answer: eval(expression).toString() });
+};`,
+  ),
+  // mathjs.eval: v6 이전 API (구버전 수식 RCE). 최신 evaluate 는 안전 사례 S3 참고
+  v(
+    'VS-EVAL',
+    8,
+    'core/appHandler.js',
+    `
+var mathjs = require('mathjs');
+module.exports.calc = function (req, res) {
+  res.render('app/calc', { output: mathjs.eval(req.body.eqn) });
+};`,
+  ),
+  s(
+    'VS-EVAL',
+    8,
+    'lib/units.js',
+    `
+const math = require('mathjs');
+const SECONDS_PER_DAY = math.eval('60 * 60 * 24');`,
+  ),
+
+  // ── VS-XXE ───────────────────────────────────────────────
+  v(
+    'VS-XXE',
+    1,
+    'core/appHandler.js',
+    `
+var libxmljs = require('libxmljs');
+module.exports.bulkProducts = function (req, res) {
+  var products = libxmljs.parseXmlString(req.files.products.data.toString('utf8'), { noent: true, noblanks: true });
+  res.json(products.root().childNodes().length);
+};`,
+  ),
+  v(
+    'VS-XXE',
+    2,
+    'routes/import.ts',
+    `
+import libxmljs from 'libxmljs2';
+export const importXml = (req: Request, res: Response) => {
+  const doc = libxmljs.parseXml(req.body, { noent: true, nonet: true });
+  res.json({ name: doc.get('//name')?.text() });
+};`,
+  ),
+  v(
+    'VS-XXE',
+    3,
+    'lib/feed.js',
+    `
+const { parseXmlString } = require('libxmljs');
+function readFeed(xml) {
+  return parseXmlString(xml, { dtdload: true });
+}`,
+  ),
+  v(
+    'VS-XXE',
+    4,
+    'lib/invoice.js',
+    `
+const libxmljs = require('libxmljs');
+const OPTIONS = { noblanks: true };
+function parseInvoice(xml) {
+  return libxmljs.parseXmlString(xml, { ...OPTIONS, noent: true });
+}`,
+  ),
+  v(
+    'VS-XXE',
+    5,
+    'routes/upload.js',
+    `
+const libxml = require('libxmljs2');
+router.post('/upload', async (req, res) => {
+  const doc = await libxml.parseXmlAsync(req.body.xml, { dtdload: true, noent: true });
+  res.json(doc.toString());
+});`,
+  ),
+  s(
+    'VS-XXE',
+    1,
+    'core/appHandler.js',
+    `
+var libxmljs = require('libxmljs');
+module.exports.bulkProducts = function (req, res) {
+  var products = libxmljs.parseXmlString(req.files.products.data.toString('utf8'), { noblanks: true });
+  res.json(products.root().childNodes().length);
+};`,
+  ),
+  s(
+    'VS-XXE',
+    2,
+    'routes/import.ts',
+    `
+import libxmljs from 'libxmljs2';
+export const importXml = (req: Request, res: Response) => {
+  const doc = libxmljs.parseXml(req.body, { noent: false, nonet: true });
+  res.json({ name: doc.get('//name')?.text() });
+};`,
+  ),
+  s(
+    'VS-XXE',
+    3,
+    'routes/import.js',
+    `
+const xml2js = require('xml2js');
+router.post('/import', (req, res) => xml2js.parseString(req.body, (err, result) => res.json(result)));`,
+  ),
+  s(
+    'VS-XXE',
+    4,
+    'routes/feed.ts',
+    `
+import { XMLParser } from 'fast-xml-parser';
+export const feed = (req: Request, res: Response) => res.json(new XMLParser().parse(req.body));`,
+  ),
+  s(
+    'VS-XXE',
+    5,
+    'public/preview.js',
+    `
+function preview(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+  return doc.documentElement.nodeName;
+}`,
   ),
 ];

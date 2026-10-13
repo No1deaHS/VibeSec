@@ -27,7 +27,7 @@ const MAX_FILE_BYTES = 512 * 1024;
 const SKIP_DIRS =
   /(^|\/)(node_modules|\.git|dist|build|\.next|coverage|vendor)\//;
 const SUPPORTED =
-  /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|html?|json|ya?ml|py|rb|go|java|kt|php|properties|toml|ini|cfg|conf|sh|tf|xml|gradle)$|(^|\/)\.env(\.[\w-]+)?$/i;
+  /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|html?|ejs|hbs|handlebars|pug|jade|njk|nunjucks|json|ya?ml|py|rb|go|java|kt|php|properties|toml|ini|cfg|conf|sh|tf|xml|gradle)$|(^|\/)\.env(\.[\w-]+)?$/i;
 
 interface Picked {
   path: string;
@@ -253,7 +253,7 @@ function NewScanForm() {
     <>
       <PageHeader
         title="새 스캔"
-        description="JS/TS 소스와 HTML(<script>·onclick 같은 이벤트 속성)은 AST 규칙 13종으로, 설정 파일(.env·.json·.yml 등)은 하드코딩 시크릿으로 점검합니다. 점검이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 결과 조회용으로 7일간 보관 후 삭제합니다."
+        description="JS/TS 소스와 HTML·서버 템플릿(EJS·Handlebars·Pug·Nunjucks)은 AST 규칙 14종으로, 설정 파일(.env·.json·.yml 등)은 하드코딩 시크릿으로 점검합니다. 점검이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 결과 조회용으로 7일간 보관 후 삭제합니다."
       />
       <Card className="max-w-3xl p-6">
         <form onSubmit={onSubmit} className="space-y-5">

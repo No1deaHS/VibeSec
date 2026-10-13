@@ -7,7 +7,7 @@ const STEPS = [
   },
   {
     title: "2. AST + AI 2단계 점검",
-    body: "AST 규칙 13종(OWASP Top 10)이 위험 후보를 넓게 찾고, AI 가 실제 취약 여부를 검증해 오탐을 줄입니다.",
+    body: "AST 규칙 14종(OWASP Top 10)이 위험 후보를 넓게 찾고, AI 가 실제 취약 여부를 검증해 오탐을 줄입니다.",
   },
   {
     title: "3. 결과 조회와 리팩토링",

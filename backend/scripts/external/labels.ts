@@ -23,6 +23,7 @@ export const PROJECTS: ExternalProject[] = [
     repo: 'https://github.com/OWASP/NodeGoat.git',
     commit: 'c5cb68a7084e4ae7dcc60e6a98768720a81841e8',
   },
+  { name: 'dvna', repo: 'https://github.com/appsecco/dvna.git', commit: '9ba473add536f66ac9007966acb2a775dd31277a' },
 ];
 
 /** 처음 측정 때 정한 알려진 취약점 (규칙 12종 범위, Recall 분모) */
@@ -238,6 +239,121 @@ export const NOSQL_VULNS: KnownVuln[] = [
   },
 ];
 
+/** DVNA (docs/solution/*.md 공식 해설) 를 세 번째 프로젝트로 추가하며 정한 정답 */
+export const DVNA_VULNS: KnownVuln[] = [
+  {
+    id: 'DV-SQLI',
+    project: 'dvna',
+    rule: 'VS-SQLI',
+    path: 'core/appHandler.js',
+    line: 10,
+    source: 'docs/solution/a1-injection.md',
+    note: '사용자 검색 SQL 에 req.body.login 결합',
+  },
+  {
+    id: 'DV-CMDI',
+    project: 'dvna',
+    rule: 'VS-CMDI',
+    path: 'core/appHandler.js',
+    line: 39,
+    source: 'docs/solution/a1-injection.md',
+    note: "exec('ping -c 2 ' + req.body.address)",
+  },
+  {
+    id: 'DV-SECRET-SESSION',
+    project: 'dvna',
+    rule: 'VS-SECRET',
+    path: 'server.js',
+    line: 24,
+    source: 'docs/solution/a2-broken-auth.md',
+    note: "세션 서명 키 'keyboard cat' (예제에 널리 퍼진 값)",
+  },
+  {
+    id: 'DV-CRYPTO-RESET',
+    project: 'dvna',
+    rule: 'VS-CRYPTO',
+    path: 'core/authHandler.js',
+    line: 49,
+    source: 'docs/solution/a2-broken-auth.md',
+    note: '비밀번호 재설정 토큰 = md5(아이디) (예측 가능)',
+  },
+  {
+    id: 'DV-XSS-REFLECTED',
+    project: 'dvna',
+    rule: 'VS-XSS',
+    path: 'views/app/products.ejs',
+    line: 20,
+    source: 'docs/solution/a7-xss.md',
+    note: 'EJS <%- 검색어 %> 이스케이프 없이 출력',
+  },
+  {
+    id: 'DV-XSS-STORED',
+    project: 'dvna',
+    rule: 'VS-XSS',
+    path: 'views/app/products.ejs',
+    line: 50,
+    source: 'docs/solution/a7-xss.md',
+    note: 'EJS <%- 상품 이름 %> 이스케이프 없이 출력',
+  },
+  {
+    id: 'DV-XSS-DOM',
+    project: 'dvna',
+    rule: 'VS-XSS',
+    path: 'views/app/adminusers.ejs',
+    line: 41,
+    source: 'docs/solution/a7-xss.md',
+    note: 'API 로 받은 사용자 이름을 innerHTML 로 출력',
+  },
+  {
+    id: 'DV-DESER',
+    project: 'dvna',
+    rule: 'VS-DESER',
+    path: 'core/appHandler.js',
+    line: 218,
+    source: 'docs/solution/a8-insecure-deserialization.md',
+    note: 'node-serialize unserialize(업로드 파일)',
+  },
+  {
+    id: 'DV-EVAL-MATHJS',
+    project: 'dvna',
+    rule: 'VS-EVAL',
+    path: 'core/appHandler.js',
+    line: 197,
+    source: 'docs/solution/a9-using-components-with-known-vulnerability.md',
+    note: 'mathjs.eval(req.body.eqn) (구버전 mathjs RCE)',
+  },
+  {
+    id: 'DV-REDIRECT',
+    project: 'dvna',
+    rule: 'VS-REDIRECT',
+    path: 'core/appHandler.js',
+    line: 188,
+    source: 'docs/solution/ax-unvalidated-redirects-and-forwards.md',
+    note: 'res.redirect(req.query.url)',
+  },
+];
+
+/** Recall 집계 묶음: 측정 시점마다 정답을 따로 세어 개선 전·후 비교가 섞이지 않게 한다. */
+export const VULN_GROUPS: Array<{ name: string; vulns: KnownVuln[] }> = [
+  { name: '처음 정답(규칙 12종 범위)', vulns: KNOWN_VULNS },
+  { name: 'VS-NOSQL 추가분', vulns: NOSQL_VULNS },
+  { name: 'DVNA 추가분', vulns: DVNA_VULNS },
+  {
+    name: 'VS-XXE 추가분',
+    vulns: [
+      {
+        id: 'DV-XXE',
+        project: 'dvna',
+        rule: 'VS-XXE',
+        path: 'core/appHandler.js',
+        line: 235,
+        source: 'docs/solution/a4-xxe.md',
+        note: 'libxmljs parseXmlString(업로드 파일, { noent: true })',
+      },
+    ],
+  },
+];
+
 /** 규칙 범위 밖이라 Recall 에는 넣지 않고 범위 공백으로만 보고하는 취약점 (현재 없음) */
 export const OUT_OF_SCOPE: Array<Omit<KnownVuln, 'rule'>> = [];
 
@@ -412,7 +528,22 @@ export const TRIAGE: Triage[] = [
     rule: 'VS-SECRET',
     path: /^(infrastructure\/terraform\/networking\.tf|lib\/insecurity\.ts|data\/static\/codefixes\/iacLeakedKeyChallenge_\d+\.tf)$/,
     verdict: 'TP',
-    reason: 'RSA 개인 키 하드코딩',
+    reason: 'RSA 개인 키·HMAC 키 하드코딩',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'server.ts',
+    verdict: 'TP',
+    reason: "cookieParser('kekse') 쿠키 서명 키 고정",
+  },
+  // DVNA
+  {
+    project: 'dvna',
+    rule: 'VS-CRYPTO',
+    path: 'core/authHandler.js',
+    verdict: 'TP',
+    reason: '비밀번호 재설정 토큰 md5(아이디) 비교 (POST 처리 쪽)',
   },
   // NodeGoat
   {

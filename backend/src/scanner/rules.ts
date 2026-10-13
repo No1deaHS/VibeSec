@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (13종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (14종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -21,7 +21,8 @@ export type RuleCode =
   | 'VS-CORS'
   | 'VS-JWT'
   | 'VS-REDIRECT'
-  | 'VS-EVAL';
+  | 'VS-EVAL'
+  | 'VS-XXE';
 
 export type OwaspCategory = 'A01' | 'A02' | 'A03' | 'A04' | 'A05' | 'A06' | 'A07' | 'A08' | 'A09' | 'A10';
 
@@ -411,6 +412,34 @@ const result = evaluate(req.body.expression);     // 수식은 전용 파서(mat
 ## 체크리스트
 - \`eval\`, \`new Function\`, 문자열 \`setTimeout\` 을 쓰지 않는다.
 - \`vm\` 모듈은 보안 경계가 아니므로 신뢰할 수 없는 코드를 실행하지 않는다.`,
+  },
+  {
+    code: 'VS-XXE',
+    name: 'XML External Entity (XXE)',
+    owasp: 'A05',
+    cwe: 'CWE-611',
+    severity: 'HIGH',
+    languages: JS_TS,
+    description:
+      'XML 파서가 외부 엔티티를 치환하면 업로드한 XML 의 <!ENTITY> 로 서버 파일(/etc/passwd 등)을 읽거나 내부망에 요청을 보낼 수 있습니다.',
+    guideMd: `## 위험 시나리오
+\`<!DOCTYPE x [<!ENTITY f SYSTEM "file:///etc/passwd">]><name>&f;</name>\` 을 올리면 파싱 결과에 서버 파일 내용이 들어갑니다.
+
+## 취약한 코드
+\`\`\`js
+const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: true });
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: false, nonet: true });
+// 또는 외부 엔티티를 지원하지 않는 파서(fast-xml-parser, xml2js)를 쓴다.
+\`\`\`
+
+## 체크리스트
+- libxmljs 의 \`noent\`·\`dtdload\` 옵션을 켜지 않는다.
+- 꼭 DTD 가 필요하면 \`nonet: true\` 로 네트워크 접근을 막고 입력 크기를 제한한다.
+- 가능하면 JSON 처럼 엔티티가 없는 형식을 쓴다.`,
   },
 ];
 

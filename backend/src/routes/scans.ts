@@ -4,7 +4,7 @@ import { AppError, notFound, validationError } from '../lib/errors.js';
 import { errorResponses, idParam, ok, paged, pageMetaSchema, pagingQuerySchema, toIso, toPaging } from '../lib/http.js';
 import type { ScanQueue } from '../pipeline/queue.js';
 import { bearerAuth } from '../plugins/auth.js';
-import { classifyFile } from '../scanner/languages.js';
+import { classifyFile, MAX_FILE_BYTES } from '../scanner/languages.js';
 import { ruleCodesForOwasp } from '../scanner/rules.js';
 import { toVulnerabilityItem, type VulnerabilityRow, vulnerabilityItemSchema } from './vulnerability-view.js';
 
@@ -17,7 +17,6 @@ export interface ScanRouteOptions {
   maxActiveScans: number;
 }
 
-const MAX_FILE_BYTES = 512 * 1024;
 const SCAN_STATUSES = ['QUEUED', 'RUNNING', 'COMPLETED', 'FAILED'] as const;
 
 interface ScanRow {
@@ -175,7 +174,7 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       });
       if (!files.some((f) => f.status === 'PENDING')) {
         throw validationError(
-          '분석할 수 있는 파일이 없습니다. 지원 형식: .js .jsx .ts .tsx .mjs .cjs .html (AST 분석), .env .json .yml 등 (시크릿 검사)',
+          '분석할 수 있는 파일이 없습니다. 지원 형식: .js .jsx .ts .tsx .mjs .cjs .html .ejs .hbs .pug .njk (AST 분석), .env .json .yml 등 (시크릿 검사)',
         );
       }
 

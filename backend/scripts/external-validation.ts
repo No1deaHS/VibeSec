@@ -10,16 +10,15 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyzeSource, type Finding } from '../src/scanner/analyzer.js';
-import { classifyFile } from '../src/scanner/languages.js';
+import { classifyFile, MAX_FILE_BYTES } from '../src/scanner/languages.js';
 import {
   type ExternalProject,
-  KNOWN_VULNS,
   type KnownVuln,
   LINE_WINDOW,
-  NOSQL_VULNS,
   OUT_OF_SCOPE,
   PROJECTS,
   TRIAGE,
+  VULN_GROUPS,
 } from './external/labels.js';
 
 interface Located extends Finding {
@@ -76,7 +75,8 @@ function scan(project: ExternalProject): { files: number; findings: Located[] } 
   for (const file of listFiles(root)) {
     const path = relative(root, file).split(sep).join('/');
     const { language } = classifyFile(path);
-    if (!language) continue;
+    // 서비스 업로드와 같은 기준: 512KB 를 넘는 파일(번들·외부 라이브러리)은 분석하지 않는다.
+    if (!language || statSync(file).size > MAX_FILE_BYTES) continue;
     files++;
     for (const f of analyzeSource(path, readFileSync(file, 'utf8'), language).findings) {
       findings.push({ ...f, project: project.name, path });
@@ -91,7 +91,7 @@ const hits = (k: KnownVuln, f: Located) =>
   f.path === k.path &&
   Math.abs(f.startLine - k.line) <= LINE_WINDOW;
 
-const ALL_KNOWN = [...KNOWN_VULNS, ...NOSQL_VULNS];
+const ALL_KNOWN = VULN_GROUPS.flatMap((g) => g.vulns);
 
 function verdictOf(f: Located): { verdict: 'TP' | 'FP' | null; reason: string } {
   if (ALL_KNOWN.some((k) => hits(k, f))) return { verdict: 'TP', reason: '알려진 취약점' };
@@ -122,12 +122,10 @@ const countIn = (list: KnownVuln[]) => list.filter((k) => detected.includes(k)).
 console.log(
   `\n[Recall] 알려진 취약점 ${ALL_KNOWN.length}건 중 ${detected.length}건 탐지 (${pct(detected.length, ALL_KNOWN.length)})`,
 );
-console.log(
-  `  처음 정답(규칙 12종 범위): ${countIn(KNOWN_VULNS)}/${KNOWN_VULNS.length} (${pct(countIn(KNOWN_VULNS), KNOWN_VULNS.length)})`,
-);
-console.log(
-  `  VS-NOSQL 추가분: ${countIn(NOSQL_VULNS)}/${NOSQL_VULNS.length} (${pct(countIn(NOSQL_VULNS), NOSQL_VULNS.length)})`,
-);
+for (const group of VULN_GROUPS) {
+  const found = countIn(group.vulns);
+  console.log(`  ${group.name}: ${found}/${group.vulns.length} (${pct(found, group.vulns.length)})`);
+}
 for (const project of PROJECTS) {
   const known = ALL_KNOWN.filter((k) => k.project === project.name);
   const found = known.filter((k) => detected.includes(k)).length;

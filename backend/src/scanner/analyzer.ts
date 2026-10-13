@@ -1,6 +1,6 @@
 /**
  * 파일 단위 보안 분석기.
- * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 13종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 14종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
  */
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
@@ -68,6 +68,10 @@ type ModuleKey =
   | 'sha1'
   | 'vm'
   | 'safe-eval'
+  | 'mathjs'
+  | 'libxmljs'
+  | 'express-session'
+  | 'cookie-parser'
   | 'v8'
   | 'http'
   | 'axios'
@@ -108,6 +112,12 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   notevil: 'safe-eval',
   'safe-eval': 'safe-eval',
   'static-eval': 'safe-eval',
+  mathjs: 'mathjs',
+  libxmljs: 'libxmljs',
+  libxmljs2: 'libxmljs',
+  'express-session': 'express-session',
+  'cookie-session': 'express-session',
+  'cookie-parser': 'cookie-parser',
   v8: 'v8',
   'node:v8': 'v8',
   http: 'http',
@@ -417,6 +427,42 @@ function arrayHasLiteral(node: t.Node | null, value: string): boolean {
   );
 }
 
+/**
+ * 숫자·고정 상수로만 만든 값인지: Math.floor(Math.random() * 10).toString(), OPERATORS[i] (리터럴만 담은 const 배열)
+ * 처럼 외부 입력이 끼어들 수 없는 값.
+ */
+function isConstantValue(path: AnyPath | null | undefined, depth = 0): boolean {
+  if (!path?.node || depth > 4) return false;
+  if (isStaticValue(path) || isNumericSafe(path)) return true;
+  const node = path.node as t.Node;
+  if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression') {
+    const method = propertyName(node.callee);
+    const object = (path.get('callee') as AnyPath).get('object') as AnyPath;
+    return (method === 'toString' || method === 'toFixed') && isNumericSafe(object);
+  }
+  if (node.type === 'MemberExpression' && node.computed && node.object.type === 'Identifier') {
+    const binding = path.scope.getBinding(node.object.name);
+    const init = binding?.constant && binding.path.isVariableDeclarator() ? binding.path.node.init : null;
+    return (
+      init?.type === 'ArrayExpression' &&
+      init.elements.every((e) => e?.type === 'StringLiteral' || e?.type === 'NumericLiteral')
+    );
+  }
+  if (node.type === 'Identifier') {
+    const binding = path.scope.getBinding(node.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return false;
+    return isConstantValue(binding.path.get('init') as AnyPath, depth + 1);
+  }
+  return false;
+}
+
+/** 문자열 결합의 모든 동적 부분이 숫자·고정 상수인 식 (eval('3*4+1') 처럼 입력이 없는 계산식) */
+function isConstantExpression(path: AnyPath): boolean {
+  if (isConstantValue(path)) return true;
+  const segments = stringSegments(path);
+  return !!segments && dynamicPaths(segments).every((p) => isConstantValue(p));
+}
+
 /** vm 샌드박스로 넘긴 객체: { … } · vm.createContext({ … }) · 그런 객체를 담은 변수 */
 function contextObject(path: AnyPath | undefined, depth = 0): AnyPath | null {
   if (!path?.node || depth > 3) return null;
@@ -632,6 +678,57 @@ class FileAnalyzer {
     this.checkJwt(path, callee, args);
     this.checkRedirectCall(path, callee, args);
     this.checkEvalCall(path, callee, args);
+    this.checkHardcodedKey(callee, args);
+    this.checkXxe(path, callee, args);
+  }
+
+  // VS-XXE: libxmljs 의 noent(엔티티 치환)·dtdload(외부 DTD 로드)는 외부 엔티티로 서버 파일을 읽게 한다.
+  private checkXxe(path: AnyPath, callee: Callee, args: AnyPath[]): void {
+    if (callee.module !== 'libxmljs') return;
+    if (!['parseXml', 'parseXmlString', 'parseXmlAsync', 'parseXmlStringAsync'].includes(callee.fn)) return;
+    const options = unwrapNode(args[1]?.node);
+    const enabled = ['noent', 'dtdload'].filter((key) => isTrue(objectProp(options, key)));
+    if (enabled.length === 0) return;
+    const tainted = this.tainted(args[0]);
+    this.add(
+      'VS-XXE',
+      path.node,
+      tainted ? 'HIGH' : 'MEDIUM',
+      `XML 파서에 ${enabled.join('·')} 옵션을 켜 외부 엔티티로 서버 파일을 읽거나 내부망에 요청할 수 있습니다${tainted ? ' (사용자가 보낸 XML)' : ''}.`,
+    );
+  }
+
+  /**
+   * VS-SECRET (서명·암호 키 인자): session({ secret: 'keyboard cat' }) 처럼 키 자리에 고정 문자열을 넣은 경우.
+   * 시크릿처럼 보이지 않는 예제 값이어도 누구나 아는 키라 세션·토큰을 위조할 수 있다.
+   */
+  private checkHardcodedKey(callee: Callee, args: AnyPath[]): void {
+    if (!this.namedSecrets) return;
+    const { module, fn } = callee;
+    let key: AnyPath | null | undefined = null;
+    let label = '';
+    if (module === 'express-session' && fn === 'default') {
+      key = objectPropPath(args[0], 'secret') ?? objectPropPath(args[0], 'keys');
+      label = '세션 서명 키';
+    } else if (module === 'cookie-parser' && fn === 'default') {
+      key = args[0];
+      label = '쿠키 서명 키';
+    } else if (module === 'jsonwebtoken' && (fn === 'sign' || fn === 'verify')) {
+      key = args[1];
+      label = 'JWT 서명 키';
+    } else if (module === 'crypto' && ['createHmac', 'createCipheriv', 'createDecipheriv'].includes(fn)) {
+      key = args[1];
+      label = fn === 'createHmac' ? 'HMAC 키' : '암호화 키';
+    }
+    if (!key?.node) return;
+    const candidates = key.isArrayExpression() ? (key.get('elements') as AnyPath[]) : [key];
+    for (const candidate of candidates) {
+      const value = literalValue(candidate.node);
+      const loc = candidate.node?.loc;
+      if (!value || !loc || this.secretLines.has(loc.start.line)) continue;
+      this.secretLines.add(loc.start.line);
+      this.add('VS-SECRET', candidate.node, 'MEDIUM', `${label}를 코드에 고정했습니다: ${maskValue(value)}`);
+    }
   }
 
   // VS-SQLI
@@ -1284,7 +1381,7 @@ class FileAnalyzer {
     const code = args[0];
     if (module === 'global' && (fn === 'eval' || fn === 'Function')) {
       const body = fn === 'Function' ? args[args.length - 1] : code;
-      if (body?.node && !isStaticValue(body)) {
+      if (body?.node && !isStaticValue(body) && !isConstantExpression(body)) {
         const tainted = this.tainted(body);
         this.add(
           'VS-EVAL',
@@ -1324,6 +1421,17 @@ class FileAnalyzer {
           `vm.${fn}() 샌드박스 안에서 사용자 입력을 eval 계열 함수로 실행합니다. vm 은 보안 경계가 아닙니다.`,
         );
       }
+      return;
+    }
+    // mathjs.eval 은 v6 이전 API 이고, 3.10.1 미만은 수식으로 원격 코드 실행이 가능했다 (최신 evaluate 는 제외).
+    if (module === 'mathjs' && fn === 'eval' && code?.node && !isStaticValue(code)) {
+      const tainted = this.tainted(code);
+      this.add(
+        'VS-EVAL',
+        path.node,
+        tainted ? 'HIGH' : 'MEDIUM',
+        `mathjs.eval 로 ${tainted ? '사용자 입력' : '동적'} 수식을 평가합니다. 구버전 mathjs 는 수식으로 원격 코드 실행이 가능하니 최신 버전의 evaluate 로 바꾸세요.`,
+      );
       return;
     }
     // notevil·safe-eval 처럼 "안전한 eval" 라이브러리도 탈출 사례가 있어 사용자 입력 실행은 위험하다.
@@ -1693,10 +1801,82 @@ export interface HtmlCodeSegment {
  * HTML 에서 JavaScript 로 분석할 조각: 인라인 <script> 블록, 이벤트 속성 값, javascript: URL 의 코드.
  * <script> 블록은 블록 밖을 공백으로 지워 위치가 그대로이고, 속성은 문자 참조를 푼 뒤 위치를 다시 계산한다.
  */
+/** <%= x %>·{{ x }}·{% … %} 같은 서버 템플릿 태그 (EJS·Handlebars·swig·nunjucks) */
+const TEMPLATE_TAG = /<%[\s\S]*?%>|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/g;
+
+/** <script> 안의 템플릿 태그를 같은 길이의 식별자(____)로 바꿔 JS 로 구문 분석되게 한다 (줄바꿈·위치 유지). */
+const neutralizeTemplateTags = (code: string) => code.replace(TEMPLATE_TAG, (tag) => tag.replace(/[^\r\n]/g, '_'));
+
+/** 템플릿 엔진별 "이스케이프 없이 출력" 문법. 식은 첫 번째로 잡힌 그룹 */
+const RAW_OUTPUTS: Array<{
+  files: RegExp;
+  pattern: RegExp;
+  engine: string;
+  show: (e: string) => string;
+  safe: string;
+}> = [
+  {
+    files: /\.ejs$/i,
+    pattern: /<%-([\s\S]*?)[-_]?%>/g,
+    engine: 'EJS',
+    show: (e) => `<%- ${e} %>`,
+    safe: '<%= %>',
+  },
+  {
+    files: /\.(?:hbs|handlebars)$/i,
+    pattern: /\{\{\{\s*([\s\S]*?)\s*\}\}\}|\{\{&\s*([\s\S]*?)\s*\}\}/g,
+    engine: 'Handlebars',
+    show: (e) => `{{{ ${e} }}}`,
+    safe: '{{ }}',
+  },
+  {
+    files: /\.(?:pug|jade)$/i,
+    pattern: /!\{([^}\n]*)\}|^[ \t]*(?:[\w.#][\w.#:-]*(?:\([^)\n]*\))?)?!=[ \t]*([^\n]+)$/gm,
+    engine: 'Pug',
+    show: (e) => `!{${e}}`,
+    safe: '#{} 또는 =',
+  },
+  {
+    files: /\.(?:html?|njk|nunjucks)$/i,
+    pattern: /\{\{\s*([^{}]*?)\s*\|\s*safe\s*\}\}/g,
+    engine: 'Nunjucks·swig',
+    show: (e) => `{{ ${e} | safe }}`,
+    safe: '| safe 없는 {{ }}',
+  },
+];
+/** <%- include('header') %>·{{{ body }}} 처럼 템플릿 조각·레이아웃 본문을 그대로 넣는 관용 표현 */
+const LAYOUT_OUTPUT = /^(?:include|partial|defineContent|contentFor)\s*\(|^>|^(?:body|content|script|style|yield)$/;
+
+/** 서버 템플릿의 원문 출력(<%- %>·{{{ }}}·!{}·| safe)은 HTML 이스케이프를 건너뛴다. */
+function templateRawOutputs(path: string, html: string): Finding[] {
+  const syntax = RAW_OUTPUTS.find((r) => r.files.test(path));
+  if (!syntax) return [];
+  const lines = lineStarts(html);
+  const rule = getRule('VS-XSS');
+  const findings: Finding[] = [];
+  for (const match of html.matchAll(syntax.pattern)) {
+    const expression = (match[1] ?? match[2] ?? '').trim();
+    if (!expression || LAYOUT_OUTPUT.test(expression) || /^(['"`]).*\1$/s.test(expression)) continue;
+    const start = positionAt(lines, match.index ?? 0);
+    const end = positionAt(lines, (match.index ?? 0) + match[0].length);
+    findings.push({
+      ruleCode: 'VS-XSS',
+      severity: rule.severity,
+      startLine: start.line,
+      endLine: end.line,
+      startCol: start.col,
+      endCol: end.col,
+      confidence: 'MEDIUM',
+      message: `${syntax.engine} ${syntax.show(expression.slice(0, 60))} 는 HTML 이스케이프 없이 출력합니다. 사용자 데이터는 ${syntax.safe} 로 출력하세요.`,
+    });
+  }
+  return findings;
+}
+
 export function htmlCodeSegments(html: string): HtmlCodeSegment[] {
   const htmlLines = lineStarts(html);
   const segments: HtmlCodeSegment[] = extractScriptBlocks(html).map((block) => ({
-    code: blankOutside(html, block.start, block.end),
+    code: neutralizeTemplateTags(blankOutside(html, block.start, block.end)),
     label: null,
     line: positionAt(htmlLines, block.start).line,
     place: (finding) => finding,
@@ -1750,7 +1930,7 @@ function analyzeHtml(
   secretLines: Set<number>,
   namedSecrets: boolean,
 ): AnalysisResult {
-  const findings = [...secretFindings];
+  const findings = [...secretFindings, ...templateRawOutputs(path, html)];
   const errors: string[] = [];
   const options = parserOptions(path, 'html', true);
   for (const segment of htmlCodeSegments(html)) {

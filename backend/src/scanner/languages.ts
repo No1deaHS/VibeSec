@@ -5,7 +5,11 @@ export type Language = 'javascript' | 'typescript' | 'html' | 'text';
 
 const JS_EXT = new Set(['.js', '.jsx', '.mjs', '.cjs']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
-const HTML_EXT = new Set(['.html', '.htm']);
+/** HTML 과 서버 템플릿 (<script>·이벤트 속성 분석 + 템플릿별 원문 출력 <%- %>·{{{ }}}·!{}·| safe 검사) */
+const HTML_EXT = new Set(['.html', '.htm', '.ejs', '.hbs', '.handlebars', '.pug', '.jade', '.njk', '.nunjucks']);
+
+/** 업로드 1개 파일 최대 크기. 넘으면 분석하지 않는다 (번들·외부 라이브러리가 대부분). */
+export const MAX_FILE_BYTES = 512 * 1024;
 const TEXT_EXT = new Set([
   '.json',
   '.yml',
@@ -76,5 +80,5 @@ export const skipsNamedSecrets = (path: string): boolean => TEST_PATH.test(path)
  */
 export function usesJsx(path: string): boolean {
   const ext = extname(path.slice(path.lastIndexOf('/') + 1));
-  return !['.ts', '.mts', '.cts', '.html', '.htm'].includes(ext);
+  return !['.ts', '.mts', '.cts'].includes(ext) && !HTML_EXT.has(ext);
 }
