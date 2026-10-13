@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (16종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (코드 분석 16종 + 의존성 2종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -24,7 +24,9 @@ export type RuleCode =
   | 'VS-EVAL'
   | 'VS-XXE'
   | 'VS-CLIENT-SECRET'
-  | 'VS-OPEN-ACCESS';
+  | 'VS-OPEN-ACCESS'
+  | 'VS-VULN-DEP'
+  | 'VS-UNKNOWN-PKG';
 
 export type OwaspCategory = 'A01' | 'A02' | 'A03' | 'A04' | 'A05' | 'A06' | 'A07' | 'A08' | 'A09' | 'A10';
 
@@ -50,6 +52,11 @@ export interface Rule {
   languages: readonly Language[];
   description: string;
   guideMd: string;
+  /**
+   * 코드가 아니라 외부 데이터(OSV·npm 레지스트리)로 판정하는 규칙.
+   * 오프라인 벤치마크로 잴 수 없고, AI 가 코드만 보고 판단할 수 없어 AI 검증도 하지 않는다.
+   */
+  external?: true;
 }
 
 /** JS 코드에 적용되는 규칙: JS/TS 파일과 HTML 안의 <script> */
@@ -516,6 +523,64 @@ match /users/{userId} { allow read, write: if request.auth != null && request.au
 - Firebase 는 \`if true\`·테스트 모드(\`request.time <\`) 규칙을 배포하지 않고, \`request.auth.uid\` 로 본인 데이터만 허용한다.
 - \`request.auth != null\` 만으로는 "로그인한 아무나" 모든 데이터에 접근할 수 있다.
 - Realtime Database 는 루트의 \`.read\`·\`.write\` 를 \`true\` 로 두지 않는다 (아래 경로 전체에 적용된다).`,
+  },
+  {
+    code: 'VS-VULN-DEP',
+    name: '알려진 취약점이 있는 의존성',
+    owasp: 'A06',
+    cwe: 'CWE-1395',
+    severity: 'HIGH',
+    languages: ['text'],
+    external: true,
+    description:
+      'package.json 의 의존성 버전에 공개된 취약점(CVE·GHSA)이 있습니다. AI 가 예전 학습 데이터로 오래된 버전을 추천하는 경우가 많습니다.',
+    guideMd: `## 위험 시나리오
+취약한 버전의 라이브러리(예: 프로토타입 오염이 있는 lodash, 경로 조작이 있는 구버전 프레임워크)를 그대로 쓰면, 내 코드가 안전해도 라이브러리의 공개된 공격 방법으로 서버가 뚫립니다.
+
+## 취약한 코드
+\`\`\`json
+{ "dependencies": { "lodash": "4.17.15" } }
+\`\`\`
+
+## 안전한 코드
+\`\`\`json
+{ "dependencies": { "lodash": "^4.17.21" } }
+\`\`\`
+
+## 체크리스트
+- 안내한 수정 버전 이상으로 올리고 \`package-lock.json\` 을 다시 만든다 (\`npm install lodash@^4.17.21\`).
+- \`npm audit\` 로 하위(간접) 의존성까지 확인한다. VibeSec 은 package.json 에 적힌 직접 의존성만 본다.
+- 수정 버전이 없으면 대체 패키지를 쓰거나 취약한 기능을 쓰지 않도록 막는다.
+- Dependabot·Renovate 로 버전 업데이트를 자동화한다.`,
+  },
+  {
+    code: 'VS-UNKNOWN-PKG',
+    name: '존재하지 않거나 의심스러운 패키지',
+    owasp: 'A08',
+    cwe: 'CWE-829',
+    severity: 'HIGH',
+    languages: ['text'],
+    external: true,
+    description:
+      'npm 레지스트리에 없는 패키지(AI 가 지어낸 이름)나 갓 올라온 저인기 패키지입니다. 공격자는 AI 가 자주 지어내는 이름을 미리 등록해 악성 코드를 심습니다(슬롭스쿼팅).',
+    guideMd: `## 위험 시나리오
+AI 가 추천한 \`react-auth-helper-pro\` 같은 그럴듯한 이름이 실제로는 없는 패키지인데, 공격자가 그 이름으로 악성 패키지를 올려 두면 \`npm install\` 때 설치 스크립트가 실행되어 키·쿠키를 훔쳐 갑니다.
+
+## 취약한 코드
+\`\`\`json
+{ "dependencies": { "express-session-secure-store": "^1.0.0" } }
+\`\`\`
+
+## 안전한 코드
+\`\`\`json
+{ "dependencies": { "express-session": "^1.18.1", "connect-redis": "^8.0.0" } }
+\`\`\`
+
+## 체크리스트
+- AI 가 추천한 패키지는 설치 전에 npm 페이지에서 다운로드 수·저장소·관리자·생성일을 확인한다.
+- 이름이 유명 패키지와 비슷하지만 다른 경우(오타·접미사)를 특히 조심한다.
+- 사내 패키지는 스코프(\`@회사/\`)를 쓰고 \`.npmrc\` 로 사내 레지스트리를 고정한다.
+- CI 에서는 \`npm ci --ignore-scripts\` 로 설치 스크립트 실행을 막는 것을 검토한다.`,
   },
 ];
 

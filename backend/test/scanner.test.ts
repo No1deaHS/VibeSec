@@ -276,7 +276,7 @@ describe('업로드 파일 분류·경로 검증', () => {
     'node_modules/lodash/index.js',
     'dist/bundle.js',
     'public/app.min.js',
-    'package-lock.json',
+    'yarn.lock', // package-lock.json 은 의존성 점검용으로 읽는다
     'logo.png',
   ])('%s 는 분석에서 제외한다', (path) => {
     const result = classifyFile(path);

@@ -34,7 +34,8 @@ export function detects(testCase: BenchmarkCase): boolean {
 export function evaluateBenchmark(cases: readonly BenchmarkCase[] = BENCHMARK_CASES): BenchmarkReport {
   const misses: string[] = [];
   const falseAlarms: string[] = [];
-  const rules = RULES.map((rule) => {
+  // 외부 데이터(OSV·npm)로 판정하는 의존성 규칙은 오프라인 벤치마크 대상이 아니다.
+  const rules = RULES.filter((rule) => !rule.external).map((rule) => {
     const score: RuleScore = { rule: rule.code, tp: 0, fn: 0, fp: 0, tn: 0, precision: null, recall: null };
     for (const c of cases.filter((x) => x.rule === rule.code)) {
       const hit = detects(c);

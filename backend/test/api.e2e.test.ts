@@ -11,6 +11,7 @@ import type { Config } from '../src/config.js';
 import type { Db } from '../src/db/pool.js';
 import { JwtService } from '../src/lib/jwt.js';
 import { AiVerifier } from '../src/pipeline/ai-verifier.js';
+import { DependencyChecker } from '../src/pipeline/dependencies.js';
 import { createScanQueue, type ScanQueue } from '../src/pipeline/queue.js';
 import { notifyScan, ScanEventHub } from '../src/pipeline/scan-events.js';
 import { createScanWorker, type ScanWorkerHandle } from '../src/pipeline/scan-worker.js';
@@ -89,6 +90,35 @@ function scriptedAi() {
   return { ai, evalCalls };
 }
 
+/** 의존성 점검용 가짜 OSV·npm: lodash 4.17.15 만 취약, reqeust-helper 는 없는 패키지 */
+const dependencyLookups: string[] = [];
+const fakeDependencyChecker = new DependencyChecker(
+  {
+    query: async (packages) => {
+      dependencyLookups.push(...packages.map((p) => `${p.name}@${p.version}`));
+      return packages.map((p) =>
+        p.name === 'lodash' && p.version === '4.17.15'
+          ? [
+              {
+                id: 'GHSA-35jh-r3h4-6jhm',
+                aliases: ['CVE-2021-23337'],
+                summary: 'Command Injection in lodash',
+                severity: 'HIGH' as const,
+                fixed: { lodash: ['4.17.21'] },
+              },
+            ]
+          : [],
+      );
+    },
+  },
+  {
+    inspect: async (name) =>
+      name === 'reqeust-helper'
+        ? { exists: false, createdAt: null, weeklyDownloads: null }
+        : { exists: true, createdAt: null, weeklyDownloads: 1_000_000 },
+  },
+);
+
 let config: Config;
 let db: Db;
 let queue: ScanQueue;
@@ -112,7 +142,7 @@ beforeAll(async () => {
     queueName: config.queueName,
     prefix: TEST_PREFIX,
     concurrency: 2,
-    deps: { db, verifier: new AiVerifier(fakeAi), maxAiCalls: 30 },
+    deps: { db, verifier: new AiVerifier(fakeAi), maxAiCalls: 30, dependencyChecker: fakeDependencyChecker },
   });
   owner = await signup(app);
   other = await signup(app);
@@ -450,7 +480,11 @@ describe('코드 업로드 → 보안 스캔 → 결과 조회', () => {
 
   it('지표: 탐지 정확도와 채택률을 계산한다', async () => {
     const metrics = (await app.inject({ method: 'GET', url: '/api/v1/metrics', headers: auth(owner) })).json().data;
-    expect(metrics.detection).toMatchObject({ rulesCovered: RULES.length, cases: BENCHMARK_CASES.length });
+    // 외부 데이터(OSV·npm)로 판정하는 의존성 규칙은 오프라인 벤치마크 대상이 아니다.
+    expect(metrics.detection).toMatchObject({
+      rulesCovered: RULES.filter((r) => !r.external).length,
+      cases: BENCHMARK_CASES.length,
+    });
     expect(metrics.detection.precision).toBeGreaterThanOrEqual(0.8);
     expect(metrics.detection.recall).toBeGreaterThanOrEqual(0.8);
     // 유효 추천: SQLI, EVAL, SECRET → 그중 1건 채택
@@ -834,6 +868,58 @@ describe('AI 검증 선택', () => {
       payload: { name: '형식 오류', aiAnalysis: 'no', files: FILES.slice(2, 3) },
     });
     expect(bad.statusCode).toBe(400);
+  });
+});
+
+describe('의존성 점검', () => {
+  const manifest = JSON.stringify(
+    {
+      name: 'shop',
+      dependencies: { lodash: '^4.17.15', express: '^5.1.0' },
+      devDependencies: { 'reqeust-helper': '1.0.0' },
+    },
+    null,
+    2,
+  );
+  const lock = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '4.17.15' } } });
+  const upload = (dependencyCheck?: boolean) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: {
+        name: '의존성',
+        ...(dependencyCheck === undefined ? {} : { dependencyCheck }),
+        files: [
+          { path: 'shop/package.json', content: manifest },
+          { path: 'shop/package-lock.json', content: lock },
+        ],
+      },
+    });
+
+  it('package.json 의 취약 버전·없는 패키지를 찾고, 이 결과는 AI 로 보내지 않는다', async () => {
+    const res = await upload();
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan).toMatchObject({ status: 'COMPLETED', dependencyCheck: true });
+    expect(dependencyLookups).toEqual(expect.arrayContaining(['lodash@4.17.15', 'express@5.1.0']));
+
+    const vulns = (
+      await app.inject({ method: 'GET', url: `/api/v1/scans/${scan.id}/vulnerabilities`, headers: auth(owner) })
+    ).json().data as Array<{ ruleCode: string; severity: string; aiVerdict: string; message: string; path: string }>;
+    expect(vulns.map((v) => [v.ruleCode, v.severity, v.aiVerdict]).sort()).toEqual([
+      ['VS-UNKNOWN-PKG', 'HIGH', 'UNVERIFIED'],
+      ['VS-VULN-DEP', 'HIGH', 'UNVERIFIED'],
+    ]);
+    expect(vulns.find((v) => v.ruleCode === 'VS-VULN-DEP')?.message).toContain('4.17.21 이상으로 올리세요');
+    expect(fakeAi.requests.some((r) => r.prompt.includes('shop/package.json'))).toBe(false);
+  });
+
+  it('끄고 올리면 외부에 조회하지 않는다', async () => {
+    const before = dependencyLookups.length;
+    const res = await upload(false);
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan).toMatchObject({ status: 'COMPLETED', dependencyCheck: false, counts: { critical: 0, high: 0 } });
+    expect(dependencyLookups.length).toBe(before);
   });
 });
 

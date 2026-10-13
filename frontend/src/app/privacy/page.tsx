@@ -27,6 +27,14 @@ const SECTIONS: Array<{ title: string; items: string[] }> = [
     ],
   },
   {
+    title: "의존성 점검을 켰을 때 외부로 보내는 정보",
+    items: [
+      "package.json 에 적힌 패키지 이름과 버전(같은 폴더 package-lock.json 의 설치 버전)을 OSV.dev(Google 이 운영하는 공개 취약점 DB)와 npm 레지스트리·다운로드 통계 API 에 조회합니다. 코드는 보내지 않습니다.",
+      "사내(private) 패키지 이름도 조회 대상에 포함되므로, 이름이 외부에 알려지면 안 되는 프로젝트는 업로드 화면에서 '의존성 점검'을 끄세요.",
+      "package-lock.json 은 브라우저에서 설치 버전만 남겨 줄인 뒤 올립니다.",
+    ],
+  },
+  {
     title: "AI 검증을 껐을 때",
     items: [
       "코드가 외부로 전송되지 않습니다. AST 규칙 결과만 저장하며, AI 오탐 판정·수정 코드 추천·추천 다시 만들기는 쓸 수 없습니다.",

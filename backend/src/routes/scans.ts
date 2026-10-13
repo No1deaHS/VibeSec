@@ -39,10 +39,11 @@ interface ScanRow {
   project_id: number | null;
   project_name: string | null;
   ai_enabled: boolean;
+  dependency_check: boolean;
 }
 
 const SCAN_COLUMNS = `id, name, status, stage, score, file_count, critical_count, high_count, medium_count, low_count,
-  error_message, queued_at, started_at, finished_at, project_id, ai_enabled,
+  error_message, queued_at, started_at, finished_at, project_id, ai_enabled, dependency_check,
   (SELECT p.name FROM projects p WHERE p.id = scans.project_id) AS project_name`;
 
 const scanSchema = {
@@ -73,6 +74,7 @@ const scanSchema = {
       properties: { id: { type: 'integer' }, name: { type: 'string' } },
     },
     aiEnabled: { type: 'boolean', description: 'AI 검증 사용 여부 (false 면 코드가 외부 AI 로 전송되지 않음)' },
+    dependencyCheck: { type: 'boolean', description: '의존성 점검(OSV·npm 레지스트리 조회) 사용 여부' },
   },
 } as const;
 
@@ -90,6 +92,7 @@ const toScan = (row: ScanRow) => ({
   finishedAt: toIso(row.finished_at),
   project: row.project_id ? { id: row.project_id, name: row.project_name ?? '' } : null,
   aiEnabled: row.ai_enabled,
+  dependencyCheck: row.dependency_check,
 });
 
 /** 업로드 경로 정규화: 상대 경로만 허용하고 ..·드라이브 문자·제어 문자는 거부한다. */
@@ -122,7 +125,13 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
 
   // ── 코드 업로드 + 스캔 요청 (비동기) ─────────────────────
   app.post<{
-    Body: { name: string; projectName?: string; aiAnalysis?: boolean; files: Array<{ path: string; content: string }> };
+    Body: {
+      name: string;
+      projectName?: string;
+      aiAnalysis?: boolean;
+      dependencyCheck?: boolean;
+      files: Array<{ path: string; content: string }>;
+    };
   }>(
     '/scans',
     {
@@ -153,6 +162,12 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
               default: true,
               description:
                 'AI 검증 사용. true 면 취약점 후보 구간과 주변 문맥(시크릿 마스킹)을 Anthropic API 로 보내 검증·수정 코드를 받는다. false 면 AST 결과만 저장하고 추천 재생성도 할 수 없다.',
+            },
+            dependencyCheck: {
+              type: 'boolean',
+              default: true,
+              description:
+                '의존성 점검. true 면 package.json 의 직접 의존성 이름·버전(같은 폴더 package-lock.json 의 설치 버전)을 OSV.dev 와 npm 레지스트리에 조회해 알려진 취약점(VS-VULN-DEP)과 없는·의심스러운 패키지(VS-UNKNOWN-PKG)를 찾는다. 코드는 보내지 않는다.',
             },
             files: {
               type: 'array',
@@ -232,13 +247,15 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
             )
           : null;
         const { rows } = await client.query<{ id: number }>(
-          'INSERT INTO scans (user_id, name, file_count, project_id, ai_enabled) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+          `INSERT INTO scans (user_id, name, file_count, project_id, ai_enabled, dependency_check)
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
           [
             request.userId,
             request.body.name.trim(),
             files.length,
             project?.rows[0]?.id ?? null,
             request.body.aiAnalysis ?? true,
+            request.body.dependencyCheck ?? true,
           ],
         );
         const id = rows[0]?.id;

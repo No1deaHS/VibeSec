@@ -4,6 +4,7 @@ import { migrate } from './db/migrate.js';
 import { createPool } from './db/pool.js';
 import { AiVerifier } from './pipeline/ai-verifier.js';
 import { ClaudeModelClient } from './pipeline/claude-client.js';
+import { DependencyChecker, NpmRegistryClient, OsvClient } from './pipeline/dependencies.js';
 import { runMaintenance } from './pipeline/maintenance.js';
 import { createScanQueue } from './pipeline/queue.js';
 import { createScanWorker } from './pipeline/scan-worker.js';
@@ -19,11 +20,16 @@ const verifier = config.anthropicApiKey
   : null;
 if (!verifier) logger.warn('ANTHROPIC_API_KEY 가 없어 AI 검증 없이 AST 결과만 저장합니다 (ai_verdict=UNVERIFIED)');
 
+// 의존성 점검: 패키지 이름·버전만 OSV.dev·npm 레지스트리에 조회한다 (조회 실패는 건너뜀).
+const dependencyChecker = config.dependencyCheck
+  ? new DependencyChecker(new OsvClient(), new NpmRegistryClient(), logger)
+  : null;
+
 const worker = createScanWorker({
   redisUrl: config.redisUrl,
   queueName: config.queueName,
   concurrency: config.workerConcurrency,
-  deps: { db, verifier, maxAiCalls: config.aiMaxCallsPerScan },
+  deps: { db, verifier, maxAiCalls: config.aiMaxCallsPerScan, dependencyChecker },
   logger,
 });
 worker.worker.on('error', (error) => logger.error({ err: error }, '워커 오류'));
@@ -39,7 +45,12 @@ const maintenance = setInterval(() => {
 }, 60_000);
 
 logger.info(
-  { queue: config.queueName, concurrency: config.workerConcurrency, ai: Boolean(verifier) },
+  {
+    queue: config.queueName,
+    concurrency: config.workerConcurrency,
+    ai: Boolean(verifier),
+    dependencyCheck: Boolean(dependencyChecker),
+  },
   '스캔 워커 시작',
 );
 

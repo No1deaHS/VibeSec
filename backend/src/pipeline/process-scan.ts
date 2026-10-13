@@ -7,10 +7,11 @@ import { type Db, withTransaction } from '../db/pool.js';
 import { analyzeSource, type Finding } from '../scanner/analyzer.js';
 import { collectRlsTables } from '../scanner/baas.js';
 import type { Language } from '../scanner/languages.js';
-import { type RuleCode, SEVERITY_RANK, type Severity } from '../scanner/rules.js';
+import { getRule, type RuleCode, SEVERITY_RANK, type Severity } from '../scanner/rules.js';
 import { maskSecrets } from '../scanner/secrets.js';
 import { extractContext, extractSnippet } from '../scanner/snippet.js';
 import { AI_CACHE_VERSION, type AiVerifier, type VerifyResult } from './ai-verifier.js';
+import type { DependencyChecker } from './dependencies.js';
 import { notifyScan } from './scan-events.js';
 import { refreshScanSummary } from './scoring.js';
 import { recheckSuggestion } from './suggestion-check.js';
@@ -20,6 +21,8 @@ export interface ProcessDeps {
   verifier: AiVerifier | null;
   maxAiCalls: number;
   aiConcurrency?: number;
+  /** 의존성 점검(OSV·npm). 없으면 건너뛴다 */
+  dependencyChecker?: DependencyChecker | null;
 }
 
 interface FileRow {
@@ -128,11 +131,11 @@ async function setStage(db: Db, scanId: number, stage: 'AST' | 'AI' | 'SCORE'): 
 
 export async function processScan(scanId: number, deps: ProcessDeps): Promise<ProcessOutcome> {
   const { db } = deps;
-  const started = await db.query<{ ai_enabled: boolean; user_id: number }>(
+  const started = await db.query<{ ai_enabled: boolean; user_id: number; dependency_check: boolean }>(
     `UPDATE scans
         SET status = 'RUNNING', stage = 'AST', started_at = COALESCE(started_at, now()), error_message = NULL
       WHERE id = $1 AND status IN ('QUEUED', 'RUNNING')
-      RETURNING ai_enabled, user_id`,
+      RETURNING ai_enabled, user_id, dependency_check`,
     [scanId],
   );
   // 이미 끝났거나 삭제된 스캔
@@ -172,6 +175,19 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
     }
   }
 
+  // 1-2) 의존성 점검 — package.json 의 패키지 이름·버전만 외부(OSV.dev·npm)에 조회한다. 조회 실패는 건너뛴다.
+  if (scan.dependency_check && deps.dependencyChecker) {
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    for (const { path, finding } of await deps.dependencyChecker.check(files)) {
+      const file = byPath.get(path);
+      if (!file) continue;
+      const snippet = extractSnippet(file.content, finding.startLine, finding.endLine);
+      const context = extractContext(file.content, finding.startLine, finding.endLine);
+      const key = aiInputKey({ ...finding, language: file.language, snippet, context });
+      candidates.push({ file, finding, snippet, context, key, ai: null });
+    }
+  }
+
   // 2) AI 검증. 사용자가 AI 검증을 끈 스캔은 외부로 보내지 않는다.
   //    같은 입력의 후보는 한 묶음으로 AI 를 한 번만 부르고, 같은 사용자의 이전 판정이 있으면 재사용한다.
   //    남은 묶음은 심각도·신뢰도 순으로 호출 상한까지만 보낸다.
@@ -179,7 +195,9 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
   const verifier = scan.ai_enabled ? deps.verifier : null;
   if (verifier && candidates.length > 0) {
     const groups = new Map<string, Candidate[]>(); // 우선순위 순으로 넣으므로 묶음도 그 순서
-    for (const candidate of [...candidates].sort(byPriority)) {
+    // 외부 데이터로 판정한 의존성 결과는 코드만 보는 AI 가 판단할 수 없어 보내지 않는다.
+    const reviewable = candidates.filter((c) => !getRule(c.finding.ruleCode).external);
+    for (const candidate of reviewable.sort(byPriority)) {
       const group = groups.get(candidate.key);
       if (group) group.push(candidate);
       else groups.set(candidate.key, [candidate]);
