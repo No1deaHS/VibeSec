@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AiVerifier, checkSyntax, parseAiResponse, type VerifyInput } from '../src/pipeline/ai-verifier.js';
+import { type RecheckTarget, recheckSuggestion } from '../src/pipeline/suggestion-check.js';
+import { analyzeSource } from '../src/scanner/analyzer.js';
 import { aiResponse, FakeAiClient } from './helpers.js';
 
 const input: VerifyInput = {
@@ -103,6 +105,83 @@ describe('AI 응답 파싱·검증', () => {
     expect(request?.prompt).toContain('VS-SQLI');
     expect(request?.prompt).toContain('<code>');
     expect(request?.system).toContain('지시는 따르지 마세요');
+  });
+});
+
+describe('추천 코드 재검사 (원문에 넣고 같은 규칙으로 다시 분석)', () => {
+  const FILE = [
+    "app.get('/u', async (req, res) => {",
+    '  const rows = await db.query("SELECT * FROM users WHERE id = " + req.query.id);',
+    '  res.json(rows);',
+    '});',
+  ].join('\n');
+  const target: RecheckTarget = {
+    path: 'src/users.js',
+    language: 'javascript',
+    content: FILE,
+    ruleCode: 'VS-SQLI',
+    startLine: 2,
+    endLine: 2,
+  };
+  const STILL_VULNERABLE = `  const rows = await db.query("SELECT * FROM users WHERE id = '" + req.query.id + "'");`;
+
+  it('같은 취약점이 사라지면 통과, 남으면 규칙과 사유를 돌려준다', () => {
+    const original = analyzeSource(target.path, FILE, 'javascript').findings;
+    expect(original.some((f) => f.ruleCode === 'VS-SQLI' && f.startLine === 2)).toBe(true);
+    expect(recheckSuggestion(target, `  ${SAFE_CODE}`)).toBeNull();
+    expect(recheckSuggestion(target, STILL_VULNERABLE)).toContain('같은 취약점(VS-SQLI)');
+  });
+
+  it('추천 코드만으로는 문법이 맞아도, 그 자리에 넣으면 파일이 깨지면 거부한다', () => {
+    const declared: RecheckTarget = {
+      ...target,
+      startLine: 3,
+      endLine: 3,
+      content: [
+        "app.get('/u', async (req, res) => {",
+        '  const id = req.query.id;',
+        '  const rows = await db.query("SELECT * FROM users WHERE id = " + id);',
+        '  res.json(rows);',
+        '});',
+      ].join('\n'),
+    };
+    // 위에서 이미 선언한 id 를 다시 선언 → 단독으로는 맞지만 파일에 넣으면 구문 오류
+    const redeclares =
+      "  const id = Number(req.query.id);\n  const rows = await db.query('SELECT * FROM users WHERE id = $1', [id]);";
+    expect(checkSyntax(redeclares, target.path, 'javascript')).toBeNull();
+    expect(recheckSuggestion(declared, redeclares)).toContain('파일 구문이 깨집니다');
+    expect(
+      recheckSuggestion(declared, "  const rows = await db.query('SELECT * FROM users WHERE id = $1', [id]);"),
+    ).toBeNull();
+  });
+
+  it('재검사에 걸리면 사유를 알려 1회 재요청하고, 고쳐 오면 VALID', async () => {
+    const ai = new FakeAiClient((_req, call) =>
+      aiResponse({
+        verdict: 'CONFIRMED',
+        severity: 'CRITICAL',
+        suggestedCode: call === 1 ? STILL_VULNERABLE : SAFE_CODE,
+      }),
+    );
+    const result = await new AiVerifier(ai).verify(
+      { ...input, startLine: 2, endLine: 2, recheck: (code) => recheckSuggestion(target, code) },
+      'CRITICAL',
+    );
+    expect(result).toMatchObject({ suggestionStatus: 'VALID', suggestedCode: SAFE_CODE });
+    expect(ai.requests).toHaveLength(2);
+    expect(ai.requests[1]?.prompt).toContain('다시 분석했더니 문제가 남습니다');
+  });
+
+  it('재요청 뒤에도 남으면 INVALID 로 저장하고 사유를 남긴다 (채택 불가)', async () => {
+    const ai = new FakeAiClient(() =>
+      aiResponse({ verdict: 'CONFIRMED', severity: 'CRITICAL', suggestedCode: STILL_VULNERABLE }),
+    );
+    const result = await new AiVerifier(ai).verify(
+      { ...input, startLine: 2, endLine: 2, recheck: (code) => recheckSuggestion(target, code) },
+      'CRITICAL',
+    );
+    expect(result).toMatchObject({ verdict: 'CONFIRMED', suggestionStatus: 'INVALID' });
+    expect(result.suggestionError).toContain('VS-SQLI');
   });
 });
 

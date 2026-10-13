@@ -3,6 +3,7 @@
  * 1) 응답 JSON 을 스키마(zod)로 검증하고 2) 추천 코드가 구문 분석을 통과하는지 확인한다.
  * 실패하면 이유를 알려 1회 재요청하고, 그래도 형식이 틀리면 AST 결과만 남긴다(UNVERIFIED).
  */
+import { createHash } from 'node:crypto';
 import { parse } from '@babel/parser';
 import { z } from 'zod';
 import { htmlCodeSegments, parserOptions } from '../scanner/analyzer.js';
@@ -34,6 +35,8 @@ export interface VerifyInput {
   previousSuggestions?: string[];
   /** 재생성: 사용자가 바라는 수정 방향 (예: "외부 라이브러리 없이") */
   hint?: string;
+  /** 구문 검사를 통과한 추천 코드를 원문에 넣어 다시 검사한다 (문제 사유, 없으면 null) */
+  recheck?: (code: string) => string | null;
 }
 
 export type AiVerdict = 'CONFIRMED' | 'REJECTED' | 'UNVERIFIED';
@@ -80,6 +83,12 @@ export const SYSTEM_PROMPT = `당신은 시큐어 코딩 전문가입니다. 정
 3. severity 는 실제 영향 기준으로 CRITICAL, HIGH, MEDIUM, LOW 중 하나입니다.
 4. explanation 은 한국어 2~4문장으로, 왜 위험한지(또는 왜 안전한지)와 수정 방향을 설명합니다.
 5. suggestedCode 는 CONFIRMED 일 때 '취약 구간'을 그대로 바꿔 넣을 수 있는 수정 코드입니다. 같은 언어로, 동작은 유지하고 변경은 최소화하며 들여쓰기를 맞추세요. 마스킹된 값(****)은 환경 변수 참조로 바꾸세요. REJECTED 면 빈 문자열입니다.`;
+
+/** 지시문·응답 형식이 바뀌면 이전 판정을 재사용하지 않도록 캐시 키에 넣는 버전 */
+export const AI_CACHE_VERSION = createHash('sha256')
+  .update(`${SYSTEM_PROMPT}\u0000${JSON.stringify(AI_RESPONSE_JSON_SCHEMA)}\u0000recheck-v1`)
+  .digest('hex')
+  .slice(0, 12);
 
 export function buildPrompt(input: VerifyInput, feedback: string | null): string {
   const rule = getRule(input.ruleCode);
@@ -208,7 +217,8 @@ export class AiVerifier {
       }
       const markup = input.language === 'html' && isMarkupSnippet(input.snippet);
       const syntaxError = checkSyntax(code, input.path, input.language, markup);
-      if (!syntaxError) {
+      const recheckError = syntaxError ? null : (input.recheck?.(code) ?? null);
+      if (!syntaxError && !recheckError) {
         return { ...base, verdict: 'CONFIRMED', suggestedCode: code, suggestionStatus: 'VALID', suggestionError: null };
       }
       invalidSuggestion = {
@@ -216,9 +226,11 @@ export class AiVerifier {
         verdict: 'CONFIRMED',
         suggestedCode: code,
         suggestionStatus: 'INVALID',
-        suggestionError: syntaxError,
+        suggestionError: syntaxError ?? recheckError,
       };
-      feedback = `suggestedCode 구문 분석 실패 — ${syntaxError}. 문법적으로 올바른 코드로 다시 작성하세요.`;
+      feedback = syntaxError
+        ? `suggestedCode 구문 분석 실패 — ${syntaxError}. 문법적으로 올바른 코드로 다시 작성하세요.`
+        : `suggestedCode 를 취약 구간에 넣어 다시 분석했더니 문제가 남습니다 — ${recheckError}. 취약 구간을 그대로 바꿔 넣었을 때 이 문제가 없도록 다시 작성하세요.`;
     }
 
     return (

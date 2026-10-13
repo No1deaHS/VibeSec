@@ -8,6 +8,7 @@ import type { Language } from '../scanner/languages.js';
 import type { RuleCode, Severity } from '../scanner/rules.js';
 import { extractContext, extractSnippet } from '../scanner/snippet.js';
 import type { ProcessDeps } from './process-scan.js';
+import { recheckSuggestion } from './suggestion-check.js';
 
 interface PendingRow {
   id: number;
@@ -66,6 +67,7 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
       ORDER BY version DESC LIMIT 3`,
     [pending.vulnerability_id, pending.version],
   );
+  const content = pending.content;
   const result = await deps.verifier.verify(
     {
       ruleCode: pending.rule_code,
@@ -74,10 +76,23 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
       startLine: pending.start_line,
       endLine: pending.end_line,
       message: pending.message,
-      snippet: extractSnippet(pending.content, pending.start_line, pending.end_line),
-      context: extractContext(pending.content, pending.start_line, pending.end_line),
+      snippet: extractSnippet(content, pending.start_line, pending.end_line),
+      context: extractContext(content, pending.start_line, pending.end_line),
       previousSuggestions: previous.rows.map((r) => r.code),
       hint: pending.hint ?? undefined,
+      // 보관 원문은 시크릿이 가려져 있지만 줄 구조는 그대로라 같은 위치에 넣어 다시 검사할 수 있다.
+      recheck: (code) =>
+        recheckSuggestion(
+          {
+            path: pending.path,
+            language: pending.language,
+            content,
+            ruleCode: pending.rule_code,
+            startLine: pending.start_line,
+            endLine: pending.end_line,
+          },
+          code,
+        ),
     },
     pending.severity,
   );

@@ -20,6 +20,8 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | 프로젝트 추이 대시보드 | 같은 프로젝트 이름의 스캔을 묶어 점수 추이 그래프·직전 대비 규칙별 변화 |
 | 보고서 다운로드 | **HTML**: 점수·OWASP 집계·취약점 상세·추천 코드·체크리스트를 담은 단일 파일 (스크립트 없음, 브라우저 인쇄로 PDF 저장). **SARIF 2.1.0**: GitHub Code Scanning 업로드·VS Code SARIF Viewer 용 — 오탐은 `suppressions`, 유효한 추천 코드는 `fixes` |
 | 외부 전송 고지·선택 | 업로드 화면에서 스캔마다 **AI 검증**(코드 조각 → Anthropic)을 켜고 끈다. 끈 스캔은 어떤 경로(추천 재생성 포함)로도 외부에 보내지 않는다. `/privacy` 데이터 처리 안내 |
+| AI 판정 묶기·재사용 | 같은 입력(규칙·코드·주변 문맥)의 후보는 AI 를 한 번만 부르고, 같은 사용자의 이전 스캔 판정을 재사용 (호출 상한 30건을 더 많은 후보에 씀) |
+| 추천 코드 재검사 | 추천 코드를 원래 자리에 끼워 넣고 같은 규칙으로 다시 분석 — 파일이 깨지거나 같은 취약점이 남으면 이유를 알려 1회 재요청, 그래도 남으면 채택 불가(INVALID) |
 
 미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
 
@@ -38,7 +40,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | 폴더 | 내용 |
 |---|---|
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
-| `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
+| `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 추천 코드 재검사(`suggestion-check.ts`), 점수 |
 | `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 (+ `/health`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 192건) |
@@ -140,9 +142,9 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | `refresh_tokens` | Refresh Token 해시(원문 미저장)·로그인 묶음(family)·교체·폐기 기록. 만료 하루 뒤 정리 |
 | `projects` | 같은 코드베이스의 스캔 묶음 (`scans.project_id`). 이름은 사용자별로 대소문자 무시 고유 |
 
-추가 컬럼: `scans.ai_enabled`(AI 검증 선택).
+추가 컬럼: `scans.ai_enabled`(AI 검증 선택), `vulnerabilities.ai_input_hash`(AI 판정 재사용 키 — 코드 원문이 아닌 SHA-256, 같은 사용자 안에서만 재사용).
 
-탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `005_ai_consent.sql` (서버·워커 시작 시 자동 적용)
+탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `006_ai_cache.sql` (서버·워커 시작 시 자동 적용)
 
 ---
 
@@ -169,7 +171,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 > HTML 은 인라인 `<script>` 블록, `onclick="…"` 같은 이벤트 속성, `href="javascript:…"` URL 의 코드를 JavaScript 로 분석하고, 줄·열은 원본 HTML 기준으로 표시합니다(`&quot;` 같은 문자 참조를 풀어도 위치 유지). `src=` 로 불러오는 외부 스크립트는 그 파일을 함께 올리면 따로 분석됩니다. JS 에서 `a.href`·`setAttribute('href' | 'onclick' | 'srcdoc', …)` 에 사용자 입력을 넣어 `javascript:` URL 이 될 수 있는 경우도 VS-XSS 로 탐지합니다. `<script>` 안의 서버 템플릿 태그(`<%= %>`·`{{ }}`·`{% %}`)는 같은 길이의 식별자로 바꿔 구문 분석합니다. 템플릿 원문 출력 중 `include`·레이아웃 본문(`<%- body %>`·`{{{body}}}`)은 제외합니다. Vue·Angular 템플릿 문법(`@click`, `(click)`, `v-html`)과 Pug 의 `script.` 블록은 분석하지 않습니다. 512KB 를 넘는 파일은 번들·외부 라이브러리로 보고 분석하지 않습니다.
 
-**2단계 판정**: AST 규칙이 후보를 넓게 찾고 → AI 가 실제 취약 여부(`CONFIRMED`/`REJECTED`)와 수정 코드를 JSON 으로 돌려줍니다. 응답은 스키마(zod)와 구문 분석(Babel)으로 검증하고, 실패하면 이유를 알려 1회 재요청, 그래도 실패하면 AST 결과만 저장(`UNVERIFIED`)합니다. AI 에는 시크릿을 마스킹한 후보 구간과 주변 문맥만 보냅니다.
+**2단계 판정**: AST 규칙이 후보를 넓게 찾고 → AI 가 실제 취약 여부(`CONFIRMED`/`REJECTED`)와 수정 코드를 JSON 으로 돌려줍니다. 응답은 스키마(zod)·구문 분석(Babel)·**재검사**(추천 코드를 원문에 넣고 같은 규칙으로 다시 분석)로 검증하고, 실패하면 이유를 알려 1회 재요청, 그래도 형식이 틀리면 AST 결과만 저장(`UNVERIFIED`)합니다. AI 에는 시크릿을 마스킹한 후보 구간과 주변 문맥만 보냅니다. 입력이 같은 후보는 한 번만 보내고, 같은 사용자·같은 모델·같은 프롬프트 버전의 이전 판정이 있으면 재사용합니다.
 
 **보안 점수** = 100 − (Critical×10 + High×5 + Medium×2 + Low×0.5), 최저 0. AI 오탐 판정과 사용자 오탐 신고는 제외합니다.
 
@@ -222,9 +224,9 @@ npm run lint && npm run typecheck
 ```
 
 - `test/scanner.test.ts`: 벤치마크 192건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
-- `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
+- `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·추천 코드 재검사·UNVERIFIED 폴백
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증 선택, 권한(404)·검증·413·429
-- `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업
+- `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 복구·정리 작업
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
 
@@ -253,5 +255,6 @@ npm run lint && npm run typecheck
 - 보안 헤더(CSP, X-Frame-Options 등)
 - 보고서: 파일 이름·코드·AI 설명을 모두 HTML 이스케이프하고 `<script>` 없이 `default-src 'none'` CSP 를 넣어, 받은 파일을 열어도 업로드 코드가 실행되지 않는다. 시크릿은 마스킹된 스니펫만 싣는다
 - 외부 전송: 업로드 화면에서 범위를 알리고 스캔마다 끌 수 있다. AI 검증을 끈 스캔은 API 와 워커 양쪽에서 추천 재생성을 막는다.
+- AI 판정 재사용은 같은 사용자의 스캔 사이에서만 한다 (다른 사용자의 코드에 대한 AI 설명이 섞이지 않게)
 - SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
 - 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)
