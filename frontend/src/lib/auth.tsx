@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { ApiError, apiFetch, type Envelope, type RequestOptions } from "./api";
+import { apiDownload, saveBlob } from "./download";
 
 /**
  * Access Token(기본 15분)은 메모리에만 둔다: 저장소에 남지 않아 XSS 로 꺼내 가기 어렵다.
@@ -90,29 +91,52 @@ export function useAuth(): AuthState {
 }
 
 /**
- * 토큰을 붙여 API 를 호출한다. 401(Access Token 만료)이면 쿠키로 한 번 갱신해 다시 시도하고,
+ * 토큰을 붙여 요청한다. 401(Access Token 만료)이면 쿠키로 한 번 갱신해 다시 시도하고,
  * 갱신도 실패하면 로그아웃 후 로그인 화면으로 보낸다.
  */
-export function useApi() {
+function useWithRefresh() {
   const { token, refresh, signOut } = useAuth();
   const router = useRouter();
   return useCallback(
-    async <T,>(
-      path: string,
-      options: Omit<RequestOptions, "token"> = {},
-    ): Promise<Envelope<T>> => {
+    async <T,>(call: (token: string | null) => Promise<T>): Promise<T> => {
       try {
-        return await apiFetch<T>(path, { ...options, token });
+        return await call(token);
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 401) throw error;
         const next = await refresh();
-        if (next) return apiFetch<T>(path, { ...options, token: next });
+        if (next) return call(next);
         await signOut();
         router.replace("/login");
         throw error;
       }
     },
     [token, refresh, signOut, router],
+  );
+}
+
+export function useApi() {
+  const withRefresh = useWithRefresh();
+  return useCallback(
+    <T,>(
+      path: string,
+      options: Omit<RequestOptions, "token"> = {},
+    ): Promise<Envelope<T>> =>
+      withRefresh((token) => apiFetch<T>(path, { ...options, token })),
+    [withRefresh],
+  );
+}
+
+/** 첨부 파일(보고서 등)을 받아 브라우저 다운로드로 저장한다. 서버가 이름을 안 주면 fallbackName. */
+export function useDownload() {
+  const withRefresh = useWithRefresh();
+  return useCallback(
+    async (path: string, fallbackName: string): Promise<void> => {
+      const { blob, filename } = await withRefresh((token) =>
+        apiDownload(path, token),
+      );
+      saveBlob(blob, filename ?? fallbackName);
+    },
+    [withRefresh],
   );
 }
 

@@ -11,17 +11,17 @@ const pct = (value: number | null) => (value === null ? '   -  ' : `${(value * 1
 
 const report = evaluateBenchmark();
 
-console.log('규칙          TP  FN  FP  TN  Precision  Recall');
-console.log('------------  --  --  --  --  ---------  ------');
+console.log('규칙              TP  FN  FP  TN  Precision  Recall');
+console.log('----------------  --  --  --  --  ---------  ------');
 for (const r of report.rules) {
   console.log(
-    `${r.rule.padEnd(12)}  ${String(r.tp).padStart(2)}  ${String(r.fn).padStart(2)}  ${String(r.fp).padStart(2)}  ${String(r.tn).padStart(2)}    ${pct(r.precision)}  ${pct(r.recall)}`,
+    `${r.rule.padEnd(16)}  ${String(r.tp).padStart(2)}  ${String(r.fn).padStart(2)}  ${String(r.fp).padStart(2)}  ${String(r.tn).padStart(2)}    ${pct(r.precision)}  ${pct(r.recall)}`,
   );
 }
 const t = report.total;
-console.log('------------  --  --  --  --  ---------  ------');
+console.log('----------------  --  --  --  --  ---------  ------');
 console.log(
-  `${'전체'.padEnd(10)}  ${String(t.tp).padStart(3)} ${String(t.fn).padStart(3)} ${String(t.fp).padStart(3)} ${String(t.tn).padStart(3)}    ${pct(t.precision)}  ${pct(t.recall)}`,
+  `${'전체'.padEnd(14)}  ${String(t.tp).padStart(3)} ${String(t.fn).padStart(3)} ${String(t.fp).padStart(3)} ${String(t.tn).padStart(3)}    ${pct(t.precision)}  ${pct(t.recall)}`,
 );
 console.log(`\n탐지 규칙 수: ${report.rulesCovered}종`);
 if (report.misses.length) console.log(`미탐(FN): ${report.misses.join(', ')}`);

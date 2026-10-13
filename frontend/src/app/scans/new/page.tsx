@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type ChangeEvent, type FormEvent, useEffect, useState } from "react";
 import {
@@ -12,6 +13,11 @@ import {
 } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import { RequireAuth, useApi } from "@/lib/auth";
+import {
+  compactLockfile,
+  isPackageLock,
+  MAX_LOCKFILE_BYTES,
+} from "@/lib/lockfile";
 import type { ProjectSummary } from "@/lib/types";
 import {
   buildGitignoreRules,
@@ -29,7 +35,11 @@ const MAX_FILE_BYTES = 512 * 1024;
 const SKIP_DIRS =
   /(^|\/)(node_modules|\.git|dist|build|\.next|coverage|vendor)\//;
 const SUPPORTED =
-  /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|html?|ejs|hbs|handlebars|pug|jade|njk|nunjucks|json|ya?ml|py|rb|go|java|kt|php|properties|toml|ini|cfg|conf|sh|tf|xml|gradle)$|(^|\/)\.env(\.[\w-]+)?$/i;
+  /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|html?|ejs|hbs|handlebars|pug|jade|njk|nunjucks|json|ya?ml|py|rb|go|java|kt|php|properties|toml|ini|cfg|conf|sh|tf|xml|gradle|sql|rules)$|(^|\/)\.env(\.[\w-]+)?$/i;
+
+/** 파일당 크기 한도. package-lock.json 은 브라우저에서 줄여 보내므로 원본이 커도 받는다. */
+const maxBytesFor = (path: string) =>
+  isPackageLock(path) ? MAX_LOCKFILE_BYTES : MAX_FILE_BYTES;
 
 interface Picked {
   path: string;
@@ -103,6 +113,80 @@ function EnvQuestion({
   );
 }
 
+/** 외부 서비스 사용 선택. 마지막 선택을 이 브라우저에만 기억한다. */
+const CHOICE_KEYS = {
+  aiAnalysis: "vibesec.aiAnalysis",
+  dependencyCheck: "vibesec.dependencyCheck",
+} as const;
+type Choice = keyof typeof CHOICE_KEYS;
+
+/** 의존성 점검 사용 여부와, 켰을 때 외부(OSV.dev·npm)로 보내는 범위를 알린다. */
+function DependencyNotice({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="rounded-md border border-line bg-plane p-4 text-sm">
+      <label className="inline-flex items-center gap-2 font-medium text-ink">
+        <input
+          type="checkbox"
+          name="dependencyCheck"
+          checked={enabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        의존성 점검 (권장)
+      </label>
+      <p className="mt-2 leading-6 text-ink-2">
+        package.json 의{" "}
+        <b className="font-medium text-ink">패키지 이름·버전만</b> OSV.dev(공개
+        취약점 DB)와 npm 레지스트리에 조회해 알려진 취약 버전과, 존재하지 않거나
+        갓 올라온(AI 가 지어낸 이름을 노린) 패키지를 찾습니다. 코드는 보내지
+        않습니다. package-lock.json 은 설치 버전만 남겨 줄여서 올립니다.
+      </p>
+    </div>
+  );
+}
+
+/** AI 검증 사용 여부와, 켰을 때 외부(Anthropic)로 보내는 범위를 업로드 전에 알린다. */
+function AiNotice({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="rounded-md border border-line bg-plane p-4 text-sm">
+      <label className="inline-flex items-center gap-2 font-medium text-ink">
+        <input
+          type="checkbox"
+          name="aiAnalysis"
+          checked={enabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        AI 검증 사용 (권장)
+      </label>
+      <p className="mt-2 leading-6 text-ink-2">
+        켜면 탐지된 취약점 후보마다{" "}
+        <b className="font-medium text-ink">해당 코드와 앞뒤 12줄, 파일 경로</b>
+        가 Anthropic(미국)의 Claude API 로 전송되어 실제 위험 여부를 판정하고
+        수정 코드를 받습니다. 비밀번호·키 값은 가린 뒤 보내며, Anthropic 은 API
+        로 받은 데이터를 기본적으로 모델 학습에 쓰지 않습니다.
+      </p>
+      <p className="mt-1 leading-6 text-ink-2">
+        끄면 코드가 외부로 나가지 않고 AST 규칙 결과만 저장합니다 (오탐
+        판정·수정 코드 추천 없음).{" "}
+        <Link href="/privacy" className="underline hover:text-ink">
+          데이터 처리 안내
+        </Link>
+      </p>
+    </div>
+  );
+}
+
 /** .gitignore 에 없어 GitHub 에 올라가는 .env: 유출 위험이므로 점검에 포함하고 경고한다. */
 function CommittedEnvWarning({ paths }: { paths: string[] }) {
   return (
@@ -135,6 +219,31 @@ function NewScanForm() {
   const [pending, setPending] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [projectNames, setProjectNames] = useState<string[]>([]);
+  const [choices, setChoices] = useState<Record<Choice, boolean>>({
+    aiAnalysis: true,
+    dependencyCheck: true,
+  });
+
+  useEffect(() => {
+    try {
+      setChoices({
+        aiAnalysis: localStorage.getItem(CHOICE_KEYS.aiAnalysis) !== "off",
+        dependencyCheck:
+          localStorage.getItem(CHOICE_KEYS.dependencyCheck) !== "off",
+      });
+    } catch {
+      // 저장소를 쓸 수 없는 환경(사생활 보호 모드 등)이면 기본값(켜짐)
+    }
+  }, []);
+
+  const changeChoice = (key: Choice, value: boolean) => {
+    setChoices((current) => ({ ...current, [key]: value }));
+    try {
+      localStorage.setItem(CHOICE_KEYS[key], value ? "on" : "off");
+    } catch {
+      // 기억하지 못해도 이번 업로드에는 반영된다
+    }
+  };
 
   // 기존 프로젝트 이름(자동 완성)과 "이 프로젝트 다시 스캔" 링크의 ?project= 값을 불러온다.
   useEffect(() => {
@@ -198,11 +307,18 @@ function NewScanForm() {
         if (isRealEnvFile(path)) next.ignoredEnv.push(path);
         continue;
       }
-      if (!SUPPORTED.test(path) || size > MAX_FILE_BYTES) {
+      if (!SUPPORTED.test(path) || size > maxBytesFor(path)) {
         if (!isGitignoreFile(path)) next.skipped++;
         continue;
       }
-      picked.push({ path, content: await text() });
+      const content = await text();
+      // package-lock.json 은 의존성 점검에 쓰는 설치 버전만 남겨 줄인다 (수 MB → 수 KB)
+      picked.push({
+        path,
+        content: isPackageLock(path)
+          ? (compactLockfile(content) ?? content)
+          : content,
+      });
       if (isRealEnvFile(path) && isCoveredByGitignore(path, rules)) {
         next.committedEnv.push(path);
       }
@@ -239,7 +355,7 @@ function NewScanForm() {
         new Uint8Array(await zip.arrayBuffer()),
         (path, size) =>
           !SKIP_DIRS.test(path) &&
-          size <= MAX_FILE_BYTES &&
+          size <= maxBytesFor(path) &&
           (SUPPORTED.test(path) || isGitignoreFile(path)),
       );
       await pickEntries(entries, { skipped, unsafe });
@@ -301,6 +417,8 @@ function NewScanForm() {
         body: {
           name: name || "이름 없는 스캔",
           ...(projectName.trim() ? { projectName: projectName.trim() } : {}),
+          aiAnalysis: choices.aiAnalysis,
+          dependencyCheck: choices.dependencyCheck,
           files: payload,
         },
       });
@@ -315,7 +433,7 @@ function NewScanForm() {
     <>
       <PageHeader
         title="새 스캔"
-        description="JS/TS 소스와 HTML·서버 템플릿(EJS·Handlebars·Pug·Nunjucks)은 AST 규칙 14종으로, 설정 파일(.env·.json·.yml 등)은 하드코딩 시크릿으로 점검합니다. 점검이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 결과 조회용으로 7일간 보관 후 삭제합니다."
+        description="JS/TS 소스와 HTML·서버 템플릿(EJS·Handlebars·Pug·Nunjucks)은 AST 규칙 16종으로, Supabase 마이그레이션(.sql)·Firebase 보안 규칙(.rules)은 DB 접근 규칙으로, 설정 파일(.env·.json·.yml 등)은 하드코딩 시크릿·브라우저 노출 키로 점검합니다. 점검이 끝나면 원문의 비밀번호·키 값은 가려서 보관하고, 원문은 결과 조회용으로 7일간 보관 후 삭제합니다."
       />
       <Card className="max-w-3xl p-6">
         <form onSubmit={onSubmit} className="space-y-5">
@@ -492,6 +610,15 @@ function NewScanForm() {
               onChange={setIncludeEnv}
             />
           ) : null}
+
+          <AiNotice
+            enabled={choices.aiAnalysis}
+            onChange={(value) => changeChoice("aiAnalysis", value)}
+          />
+          <DependencyNotice
+            enabled={choices.dependencyCheck}
+            onChange={(value) => changeChoice("dependencyCheck", value)}
+          />
 
           <ErrorBox message={error} />
           <Button type="submit" disabled={pending}>

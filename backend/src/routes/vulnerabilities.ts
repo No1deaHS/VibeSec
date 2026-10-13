@@ -236,13 +236,15 @@ export const vulnerabilityRoutes: FastifyPluginAsync<VulnerabilityRouteOptions> 
 
       const created = await withTransaction(db, async (client) => {
         // 같은 취약점에 대한 동시 요청을 줄 세워 버전 번호·개수 검사가 겹치지 않게 한다.
-        const { rows } = await client.query<{ has_source: boolean }>(
-          `SELECT f.content IS NOT NULL AS has_source
-             FROM vulnerabilities v JOIN scan_files f ON f.id = v.scan_file_id
+        const { rows } = await client.query<{ has_source: boolean; ai_enabled: boolean }>(
+          `SELECT f.content IS NOT NULL AS has_source, s.ai_enabled
+             FROM vulnerabilities v JOIN scan_files f ON f.id = v.scan_file_id JOIN scans s ON s.id = v.scan_id
             WHERE v.id = $1
               FOR UPDATE OF v`,
           [vulnId],
         );
+        // AI 검증을 끄고 올린 코드는 재생성으로도 외부 AI 에 보내지 않는다.
+        if (rows[0] && !rows[0].ai_enabled) throw conflict('AI 검증을 끄고 점검한 스캔이라 추천을 만들 수 없습니다');
         if (!rows[0]?.has_source) throw conflict('원문 보관 기간(7일)이 지나 추천을 다시 만들 수 없습니다');
         const stats = await client.query<{ count: number; pending: number; latest: number }>(
           `SELECT COUNT(*)::int AS count,

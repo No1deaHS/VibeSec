@@ -29,9 +29,12 @@ const TEXT_EXT = new Set([
   '.tf',
   '.xml',
   '.gradle',
+  '.sql', // Supabase 마이그레이션 (RLS)
+  '.rules', // firestore.rules·storage.rules
 ]);
 const SKIP_DIRS = ['node_modules/', 'dist/', 'build/', '.next/', 'vendor/', '.git/', 'coverage/'];
-const LOCK_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'composer.lock']);
+// package-lock.json 은 의존성 점검에서 설치 버전을 읽으려고 받는다 (브라우저가 버전만 남겨 줄여 보낸다).
+const LOCK_FILES = new Set(['yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'composer.lock']);
 
 export interface FileClass {
   language: Language | null;

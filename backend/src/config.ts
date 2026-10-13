@@ -27,6 +27,8 @@ const EnvSchema = z.object({
   AI_MODEL: z.string().min(1).default('claude-opus-5-5'),
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   AI_MAX_CALLS_PER_SCAN: z.coerce.number().int().min(0).default(30),
+  /** 의존성 점검(OSV.dev·npm 레지스트리 조회). 외부 통신이 막힌 환경이면 false */
+  DEPENDENCY_CHECK: z.enum(['true', 'false']).default('true'),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
   QUEUE_NAME: z.string().min(1).default('vibesec-scans'),
   UPLOAD_MAX_BYTES: z.coerce
@@ -63,6 +65,7 @@ export interface Config {
   aiModel: string;
   aiTimeoutMs: number;
   aiMaxCallsPerScan: number;
+  dependencyCheck: boolean;
   workerConcurrency: number;
   queueName: string;
   uploadMaxBytes: number;
@@ -96,6 +99,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     aiModel: e.AI_MODEL,
     aiTimeoutMs: e.AI_TIMEOUT_MS,
     aiMaxCallsPerScan: e.AI_MAX_CALLS_PER_SCAN,
+    dependencyCheck: e.DEPENDENCY_CHECK === 'true',
     workerConcurrency: e.WORKER_CONCURRENCY,
     queueName: e.QUEUE_NAME,
     uploadMaxBytes: e.UPLOAD_MAX_BYTES,

@@ -11,6 +11,7 @@ import type { Config } from '../src/config.js';
 import type { Db } from '../src/db/pool.js';
 import { JwtService } from '../src/lib/jwt.js';
 import { AiVerifier } from '../src/pipeline/ai-verifier.js';
+import { DependencyChecker } from '../src/pipeline/dependencies.js';
 import { createScanQueue, type ScanQueue } from '../src/pipeline/queue.js';
 import { notifyScan, ScanEventHub } from '../src/pipeline/scan-events.js';
 import { createScanWorker, type ScanWorkerHandle } from '../src/pipeline/scan-worker.js';
@@ -89,6 +90,35 @@ function scriptedAi() {
   return { ai, evalCalls };
 }
 
+/** 의존성 점검용 가짜 OSV·npm: lodash 4.17.15 만 취약, reqeust-helper 는 없는 패키지 */
+const dependencyLookups: string[] = [];
+const fakeDependencyChecker = new DependencyChecker(
+  {
+    query: async (packages) => {
+      dependencyLookups.push(...packages.map((p) => `${p.name}@${p.version}`));
+      return packages.map((p) =>
+        p.name === 'lodash' && p.version === '4.17.15'
+          ? [
+              {
+                id: 'GHSA-35jh-r3h4-6jhm',
+                aliases: ['CVE-2021-23337'],
+                summary: 'Command Injection in lodash',
+                severity: 'HIGH' as const,
+                fixed: { lodash: ['4.17.21'] },
+              },
+            ]
+          : [],
+      );
+    },
+  },
+  {
+    inspect: async (name) =>
+      name === 'reqeust-helper'
+        ? { exists: false, createdAt: null, weeklyDownloads: null }
+        : { exists: true, createdAt: null, weeklyDownloads: 1_000_000 },
+  },
+);
+
 let config: Config;
 let db: Db;
 let queue: ScanQueue;
@@ -112,7 +142,7 @@ beforeAll(async () => {
     queueName: config.queueName,
     prefix: TEST_PREFIX,
     concurrency: 2,
-    deps: { db, verifier: new AiVerifier(fakeAi), maxAiCalls: 30 },
+    deps: { db, verifier: new AiVerifier(fakeAi), maxAiCalls: 30, dependencyChecker: fakeDependencyChecker },
   });
   owner = await signup(app);
   other = await signup(app);
@@ -450,7 +480,11 @@ describe('코드 업로드 → 보안 스캔 → 결과 조회', () => {
 
   it('지표: 탐지 정확도와 채택률을 계산한다', async () => {
     const metrics = (await app.inject({ method: 'GET', url: '/api/v1/metrics', headers: auth(owner) })).json().data;
-    expect(metrics.detection).toMatchObject({ rulesCovered: RULES.length, cases: BENCHMARK_CASES.length });
+    // 외부 데이터(OSV·npm)로 판정하는 의존성 규칙은 오프라인 벤치마크 대상이 아니다.
+    expect(metrics.detection).toMatchObject({
+      rulesCovered: RULES.filter((r) => !r.external).length,
+      cases: BENCHMARK_CASES.length,
+    });
     expect(metrics.detection.precision).toBeGreaterThanOrEqual(0.8);
     expect(metrics.detection.recall).toBeGreaterThanOrEqual(0.8);
     // 유효 추천: SQLI, EVAL, SECRET → 그중 1건 채택
@@ -783,6 +817,203 @@ describe('실시간 진행 (SSE)', () => {
   });
 });
 
+describe('AI 검증 선택', () => {
+  it('끄고 올리면 코드가 AI 로 가지 않고 AST 결과만 남으며, 추천 재생성도 막힌다', async () => {
+    // 다른 테스트가 남긴 스캔의 AI 요청이 섞일 수 있어 개수가 아니라 이 파일 경로가 담긴 요청이 없는지 본다.
+    const path = 'src/no-ai-consent.js';
+    const sentToAi = () => fakeAi.requests.some((r) => r.prompt.includes(path));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'AI 없이', aiAnalysis: false, files: [{ path, content: FILES[2]?.content ?? '' }] },
+    });
+    expect(res.statusCode).toBe(202);
+    const scanId = res.json().data.id;
+    const scan = await waitForScan(app, owner, scanId);
+    expect(scan).toMatchObject({ status: 'COMPLETED', aiEnabled: false, counts: { high: 1 } });
+    expect(sentToAi()).toBe(false);
+
+    const vulns = (
+      await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/vulnerabilities`, headers: auth(owner) })
+    ).json().data;
+    expect(vulns.map((v: { aiVerdict: string }) => v.aiVerdict)).toEqual(['UNVERIFIED']);
+    const regenerate = await app.inject({
+      method: 'POST',
+      url: `/api/v1/vulnerabilities/${vulns[0].id}/suggestions`,
+      headers: auth(owner),
+      payload: {},
+    });
+    expect(regenerate.statusCode).toBe(409);
+    expect(regenerate.json().error.message).toContain('AI 검증을 끄고');
+    expect(sentToAi()).toBe(false);
+
+    const report = await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/report`, headers: auth(owner) });
+    expect(report.body).toContain('사용 안 함 (사용자 선택)');
+  });
+
+  it('값을 주지 않으면 AI 검증을 쓴다 (기존 API 호환)', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: 'AI 기본값', files: FILES.slice(2, 3) },
+    });
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan.aiEnabled).toBe(true);
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: '형식 오류', aiAnalysis: 'no', files: FILES.slice(2, 3) },
+    });
+    expect(bad.statusCode).toBe(400);
+  });
+});
+
+describe('의존성 점검', () => {
+  const manifest = JSON.stringify(
+    {
+      name: 'shop',
+      dependencies: { lodash: '^4.17.15', express: '^5.1.0' },
+      devDependencies: { 'reqeust-helper': '1.0.0' },
+    },
+    null,
+    2,
+  );
+  const lock = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '4.17.15' } } });
+  const upload = (dependencyCheck?: boolean) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: {
+        name: '의존성',
+        ...(dependencyCheck === undefined ? {} : { dependencyCheck }),
+        files: [
+          { path: 'shop/package.json', content: manifest },
+          { path: 'shop/package-lock.json', content: lock },
+        ],
+      },
+    });
+
+  it('package.json 의 취약 버전·없는 패키지를 찾고, 이 결과는 AI 로 보내지 않는다', async () => {
+    const res = await upload();
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan).toMatchObject({ status: 'COMPLETED', dependencyCheck: true });
+    expect(dependencyLookups).toEqual(expect.arrayContaining(['lodash@4.17.15', 'express@5.1.0']));
+
+    const vulns = (
+      await app.inject({ method: 'GET', url: `/api/v1/scans/${scan.id}/vulnerabilities`, headers: auth(owner) })
+    ).json().data as Array<{ ruleCode: string; severity: string; aiVerdict: string; message: string; path: string }>;
+    expect(vulns.map((v) => [v.ruleCode, v.severity, v.aiVerdict]).sort()).toEqual([
+      ['VS-UNKNOWN-PKG', 'HIGH', 'UNVERIFIED'],
+      ['VS-VULN-DEP', 'HIGH', 'UNVERIFIED'],
+    ]);
+    expect(vulns.find((v) => v.ruleCode === 'VS-VULN-DEP')?.message).toContain('4.17.21 이상으로 올리세요');
+    expect(fakeAi.requests.some((r) => r.prompt.includes('shop/package.json'))).toBe(false);
+  });
+
+  it('끄고 올리면 외부에 조회하지 않는다', async () => {
+    const before = dependencyLookups.length;
+    const res = await upload(false);
+    const scan = await waitForScan(app, owner, res.json().data.id);
+    expect(scan).toMatchObject({ status: 'COMPLETED', dependencyCheck: false, counts: { critical: 0, high: 0 } });
+    expect(dependencyLookups.length).toBe(before);
+  });
+});
+
+describe('보고서 다운로드', () => {
+  let scanId: number;
+  const report = (query = '', user = owner, id = scanId) =>
+    app.inject({ method: 'GET', url: `/api/v1/scans/${id}/report${query}`, headers: auth(user) });
+
+  beforeAll(async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scans',
+      headers: auth(owner),
+      payload: { name: '보고서 <데모>/v1', files: FILES },
+    });
+    scanId = res.json().data.id;
+    await waitForScan(app, owner, scanId);
+  });
+
+  it('HTML: 첨부 파일로 내려 주고, 코드·이름은 이스케이프하며 시크릿 원문은 싣지 않는다', async () => {
+    const res = await report();
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toBe('text/html; charset=utf-8');
+    expect(res.headers['content-disposition']).toBe(
+      `attachment; filename="vibesec-scan-${scanId}.html"; filename*=UTF-8''${encodeURIComponent(`vibesec-보고서 _데모_v1-${scanId}.html`)}`,
+    );
+    const html = res.body;
+    expect(html).toContain(`content="default-src 'none'; style-src 'unsafe-inline'"`);
+    expect(html).not.toMatch(/<script/i);
+    expect(html).toContain('<h1>보고서 &lt;데모&gt;/v1</h1>');
+    expect(html).toContain('70<small> / 100');
+    expect(html).toContain('취약점 상세 (4건, 심각도 순)');
+    expect(html).toContain('SQL Injection');
+    expect(html).toContain('&lt;h1&gt;');
+    expect(html).not.toContain("'<h1>' +");
+    expect(html).not.toContain('Tr0ub4dor');
+    // AI 오탐(CRYPTO)은 상세가 아니라 제외 목록에 사유와 함께 나온다
+    expect(html).toContain('점수에서 제외한 항목 (1건)');
+    expect(html).toContain('ETag 용도라 보안 목적이 아닙니다.');
+  });
+
+  it('SARIF: 2.1.0 규격으로 규칙·결과·오탐 억제·추천 수정을 담는다', async () => {
+    const res = await report('?format=sarif');
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toBe('application/sarif+json; charset=utf-8');
+    expect(res.headers['content-disposition']).toContain(`filename="vibesec-scan-${scanId}.sarif"`);
+    const sarif = res.json();
+    expect(sarif.version).toBe('2.1.0');
+    const run = sarif.runs[0];
+    expect(run.tool.driver.name).toBe('VibeSec');
+    expect(run.tool.driver.rules).toHaveLength(RULES.length);
+    const sqliRule = run.tool.driver.rules.find((r: { id: string }) => r.id === 'VS-SQLI');
+    expect(sqliRule.properties.tags).toEqual(
+      expect.arrayContaining(['security', 'external/cwe/cwe-89', 'owasp-top10-2021/A03']),
+    );
+    expect(Number(sqliRule.properties['security-severity'])).toBeGreaterThanOrEqual(9);
+
+    // biome-ignore lint/suspicious/noExplicitAny: SARIF 결과 구조를 그대로 따라가며 검사한다
+    const results: any[] = run.results;
+    expect(results).toHaveLength(5);
+    const byRule = (id: string) => results.find((r) => r.ruleId === id);
+    const sqli = byRule('VS-SQLI');
+    expect(sqli.level).toBe('error');
+    expect(run.tool.driver.rules[sqli.ruleIndex].id).toBe('VS-SQLI');
+    expect(sqli.locations[0].physicalLocation).toMatchObject({
+      artifactLocation: { uri: 'src/routes/users.js', uriBaseId: '%SRCROOT%' },
+      region: { startLine: 5, endLine: 5 },
+    });
+    expect(sqli.partialFingerprints.primaryLocationLineHash).toMatch(/^[0-9a-f]{16}:\d+$/);
+    expect(sqli.fixes[0].artifactChanges[0].replacements[0]).toEqual({
+      deletedRegion: { startLine: 5, endLine: 5 },
+      insertedContent: {
+        text: "const rows = await db.query('SELECT * FROM users WHERE name = $1', [req.query.name]);\n",
+      },
+    });
+    expect(byRule('VS-CRYPTO').suppressions).toEqual([expect.objectContaining({ kind: 'external' })]);
+    expect(byRule('VS-XSS').fixes).toBeUndefined(); // 구문 오류 추천은 수정안으로 넣지 않는다
+    expect(res.body).not.toContain('Tr0ub4dor');
+  });
+
+  it('형식이 틀리면 400, 남의 스캔은 404, 토큰이 없으면 401, 분석이 안 끝났으면 409', async () => {
+    expect((await report('?format=pdf')).statusCode).toBe(400);
+    expect((await report('', other)).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/scans/${scanId}/report` })).statusCode).toBe(401);
+    const { rows } = await db.query<{ id: number }>(
+      "INSERT INTO scans (user_id, name, file_count) VALUES ($1, '대기 중', 1) RETURNING id",
+      [owner.id],
+    );
+    const queued = await report('', owner, rows[0]?.id);
+    expect(queued.statusCode).toBe(409);
+    expect(queued.json().error.code).toBe('CONFLICT');
+  });
+});
+
 describe('공통 규격', () => {
   it('없는 경로도 공통 오류 형식으로 응답한다', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/nope' });
@@ -819,6 +1050,7 @@ describe('공통 규격', () => {
       'POST /api/v1/vulnerabilities/{vulnId}/suggestions',
       'GET /api/v1/projects',
       'GET /api/v1/projects/{projectId}',
+      'GET /api/v1/scans/{scanId}/report',
     ];
     expect(operations).toEqual(expect.arrayContaining(secondPhase));
     expect(operations).toHaveLength(15 + secondPhase.length);

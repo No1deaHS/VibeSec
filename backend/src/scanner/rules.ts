@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (14종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (코드 분석 16종 + 의존성 2종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -22,7 +22,11 @@ export type RuleCode =
   | 'VS-JWT'
   | 'VS-REDIRECT'
   | 'VS-EVAL'
-  | 'VS-XXE';
+  | 'VS-XXE'
+  | 'VS-CLIENT-SECRET'
+  | 'VS-OPEN-ACCESS'
+  | 'VS-VULN-DEP'
+  | 'VS-UNKNOWN-PKG';
 
 export type OwaspCategory = 'A01' | 'A02' | 'A03' | 'A04' | 'A05' | 'A06' | 'A07' | 'A08' | 'A09' | 'A10';
 
@@ -48,6 +52,11 @@ export interface Rule {
   languages: readonly Language[];
   description: string;
   guideMd: string;
+  /**
+   * 코드가 아니라 외부 데이터(OSV·npm 레지스트리)로 판정하는 규칙.
+   * 오프라인 벤치마크로 잴 수 없고, AI 가 코드만 보고 판단할 수 없어 AI 검증도 하지 않는다.
+   */
+  external?: true;
 }
 
 /** JS 코드에 적용되는 규칙: JS/TS 파일과 HTML 안의 <script> */
@@ -440,6 +449,138 @@ const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: fals
 - libxmljs 의 \`noent\`·\`dtdload\` 옵션을 켜지 않는다.
 - 꼭 DTD 가 필요하면 \`nonet: true\` 로 네트워크 접근을 막고 입력 크기를 제한한다.
 - 가능하면 JSON 처럼 엔티티가 없는 형식을 쓴다.`,
+  },
+  {
+    code: 'VS-CLIENT-SECRET',
+    name: '브라우저에 노출되는 서버 전용 키',
+    owasp: 'A01',
+    cwe: 'CWE-200',
+    severity: 'CRITICAL',
+    languages: [...JS_TS, 'text'],
+    description:
+      'NEXT_PUBLIC_·VITE_ 같은 공개 접두사를 붙인 비밀 키나 dangerouslyAllowBrowser 로 브라우저에서 쓰는 AI 키는 빌드 결과에 그대로 들어가 방문자 누구나 꺼내 쓸 수 있습니다.',
+    guideMd: `## 위험 시나리오
+개발자 도구에서 번들을 열어 \`sk-...\`·\`service_role\` 키를 복사한 뒤, AI API 요금을 대신 쓰거나 RLS 를 우회해 Supabase 데이터를 모두 읽고 지웁니다. 공개 접두사가 붙은 값은 **빌드할 때 자바스크립트 파일에 문자열로 박히므로** .env 를 커밋하지 않아도 노출됩니다.
+
+## 취약한 코드
+\`\`\`js
+// .env: NEXT_PUBLIC_OPENAI_API_KEY=sk-...   /   VITE_SUPABASE_SERVICE_ROLE_KEY=...
+const openai = new OpenAI({ apiKey: process.env.NEXT_PUBLIC_OPENAI_API_KEY, dangerouslyAllowBrowser: true });
+const admin = createClient(url, import.meta.env.VITE_SUPABASE_SERVICE_ROLE_KEY);
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+// app/api/chat/route.ts — 서버에서만 키를 쓰고, 브라우저는 이 API 를 호출한다
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// 브라우저에는 공개용 키만 (RLS 로 보호)
+const supabase = createClient(url, process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
+\`\`\`
+
+## 체크리스트
+- 비밀 키(secret·service_role·AI API 키·DB 주소)에는 \`NEXT_PUBLIC_\`·\`VITE_\`·\`REACT_APP_\`·\`EXPO_PUBLIC_\` 접두사를 붙이지 않는다.
+- AI SDK 의 \`dangerouslyAllowBrowser: true\` 를 쓰지 말고 서버 라우트를 거쳐 호출한다.
+- 브라우저에는 Supabase anon·publishable 키, Stripe publishable 키처럼 공개용으로 만든 키만 둔다.
+- 이미 배포했다면 키를 즉시 폐기·재발급한다 (번들·CDN 캐시에 남아 있다).`,
+  },
+  {
+    code: 'VS-OPEN-ACCESS',
+    name: 'DB 접근 규칙 미설정 (Supabase RLS·Firebase 규칙)',
+    owasp: 'A01',
+    cwe: 'CWE-862',
+    severity: 'CRITICAL',
+    languages: ['text'],
+    description:
+      'Supabase 테이블에 RLS 를 켜지 않거나 using (true) 정책을 두면, 또는 Firebase 규칙을 if true·테스트 모드로 두면 브라우저에 공개된 키만으로 누구나 전체 데이터를 읽고 고칠 수 있습니다.',
+    guideMd: `## 위험 시나리오
+앱 번들에 들어 있는 Supabase anon 키나 Firebase 설정으로 REST API 를 직접 호출해 다른 사용자의 개인정보를 내려받고, 데이터를 바꾸거나 지웁니다. 화면에서 막아 둔 기능도 DB 규칙이 열려 있으면 소용없습니다.
+
+## 취약한 코드
+\`\`\`sql
+create table public.profiles (id uuid primary key, email text, phone text);  -- RLS 미설정
+create policy "anyone can update" on posts for update using (true);
+\`\`\`
+\`\`\`
+// firestore.rules
+match /{document=**} { allow read, write: if true; }
+match /{document=**} { allow read, write: if request.time < timestamp.date(2026, 12, 1); } // 테스트 모드
+\`\`\`
+
+## 안전한 코드
+\`\`\`sql
+alter table public.profiles enable row level security;
+create policy "본인 프로필만 조회" on profiles for select to authenticated using ((select auth.uid()) = id);
+create policy "본인 글만 수정" on posts for update to authenticated using ((select auth.uid()) = user_id);
+\`\`\`
+\`\`\`
+// firestore.rules
+match /users/{userId} { allow read, write: if request.auth != null && request.auth.uid == userId; }
+\`\`\`
+
+## 체크리스트
+- Supabase 의 public 스키마 테이블은 만들 때 바로 \`enable row level security\` 를 켠다.
+- 수정·삭제 정책은 \`using (true)\` 대신 행 소유자 조건(\`auth.uid() = user_id\`)으로 좁힌다.
+- Firebase 는 \`if true\`·테스트 모드(\`request.time <\`) 규칙을 배포하지 않고, \`request.auth.uid\` 로 본인 데이터만 허용한다.
+- \`request.auth != null\` 만으로는 "로그인한 아무나" 모든 데이터에 접근할 수 있다.
+- Realtime Database 는 루트의 \`.read\`·\`.write\` 를 \`true\` 로 두지 않는다 (아래 경로 전체에 적용된다).`,
+  },
+  {
+    code: 'VS-VULN-DEP',
+    name: '알려진 취약점이 있는 의존성',
+    owasp: 'A06',
+    cwe: 'CWE-1395',
+    severity: 'HIGH',
+    languages: ['text'],
+    external: true,
+    description:
+      'package.json 의 의존성 버전에 공개된 취약점(CVE·GHSA)이 있습니다. AI 가 예전 학습 데이터로 오래된 버전을 추천하는 경우가 많습니다.',
+    guideMd: `## 위험 시나리오
+취약한 버전의 라이브러리(예: 프로토타입 오염이 있는 lodash, 경로 조작이 있는 구버전 프레임워크)를 그대로 쓰면, 내 코드가 안전해도 라이브러리의 공개된 공격 방법으로 서버가 뚫립니다.
+
+## 취약한 코드
+\`\`\`json
+{ "dependencies": { "lodash": "4.17.15" } }
+\`\`\`
+
+## 안전한 코드
+\`\`\`json
+{ "dependencies": { "lodash": "^4.17.21" } }
+\`\`\`
+
+## 체크리스트
+- 안내한 수정 버전 이상으로 올리고 \`package-lock.json\` 을 다시 만든다 (\`npm install lodash@^4.17.21\`).
+- \`npm audit\` 로 하위(간접) 의존성까지 확인한다. VibeSec 은 package.json 에 적힌 직접 의존성만 본다.
+- 수정 버전이 없으면 대체 패키지를 쓰거나 취약한 기능을 쓰지 않도록 막는다.
+- Dependabot·Renovate 로 버전 업데이트를 자동화한다.`,
+  },
+  {
+    code: 'VS-UNKNOWN-PKG',
+    name: '존재하지 않거나 의심스러운 패키지',
+    owasp: 'A08',
+    cwe: 'CWE-829',
+    severity: 'HIGH',
+    languages: ['text'],
+    external: true,
+    description:
+      'npm 레지스트리에 없는 패키지(AI 가 지어낸 이름)나 갓 올라온 저인기 패키지입니다. 공격자는 AI 가 자주 지어내는 이름을 미리 등록해 악성 코드를 심습니다(슬롭스쿼팅).',
+    guideMd: `## 위험 시나리오
+AI 가 추천한 \`react-auth-helper-pro\` 같은 그럴듯한 이름이 실제로는 없는 패키지인데, 공격자가 그 이름으로 악성 패키지를 올려 두면 \`npm install\` 때 설치 스크립트가 실행되어 키·쿠키를 훔쳐 갑니다.
+
+## 취약한 코드
+\`\`\`json
+{ "dependencies": { "express-session-secure-store": "^1.0.0" } }
+\`\`\`
+
+## 안전한 코드
+\`\`\`json
+{ "dependencies": { "express-session": "^1.18.1", "connect-redis": "^8.0.0" } }
+\`\`\`
+
+## 체크리스트
+- AI 가 추천한 패키지는 설치 전에 npm 페이지에서 다운로드 수·저장소·관리자·생성일을 확인한다.
+- 이름이 유명 패키지와 비슷하지만 다른 경우(오타·접미사)를 특히 조심한다.
+- 사내 패키지는 스코프(\`@회사/\`)를 쓰고 \`.npmrc\` 로 사내 레지스트리를 고정한다.
+- CI 에서는 \`npm ci --ignore-scripts\` 로 설치 스크립트 실행을 막는 것을 검토한다.`,
   },
 ];
 

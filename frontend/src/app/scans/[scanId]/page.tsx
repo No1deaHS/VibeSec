@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { SeverityBadge, SeverityBar } from "@/components/Severity";
 import { Button, Card, ErrorBox, Loading, PageHeader } from "@/components/ui";
 import { ApiError } from "@/lib/api";
-import { RequireAuth, useApi, useAuth } from "@/lib/auth";
+import { RequireAuth, useApi, useAuth, useDownload } from "@/lib/auth";
 import {
   formatDate,
   STAGES,
@@ -33,6 +33,8 @@ const OWASP_OPTIONS = [
   ["A08", "A08 무결성 실패"],
   ["A10", "A10 SSRF"],
 ] as const;
+
+type ReportFormat = "html" | "sarif";
 
 function Progress({ scan }: { scan: Scan }) {
   const current = STAGES.findIndex((s) => s.key === scan.stage);
@@ -110,6 +112,12 @@ function ScoreCard({ scan }: { scan: Scan }) {
         100 − (치명×10 + 높음×5 + 보통×2 + 낮음×0.5) · AI 오탐 판정·오탐 신고
         제외
       </p>
+      {scan.aiEnabled === false ? (
+        <p className="mt-2 text-xs text-ink-2">
+          AI 검증 없이 점검한 스캔입니다 — 코드가 외부로 전송되지 않았고, 오탐
+          판정·수정 코드 추천이 없습니다.
+        </p>
+      ) : null}
     </Card>
   );
 }
@@ -318,10 +326,12 @@ function ScanResult({ scan }: { scan: Scan }) {
 
 function ScanDetail({ scanId }: { scanId: string }) {
   const api = useApi();
+  const download = useDownload();
   const { token } = useAuth();
   const router = useRouter();
   const [scan, setScan] = useState<Scan | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState<ReportFormat | null>(null);
 
   // QUEUED/RUNNING 동안은 SSE 로 진행 상황을 받는다. SSE 가 안 되는 환경이면 1.5초 폴링으로 대체한다.
   useEffect(() => {
@@ -377,6 +387,21 @@ function ScanDetail({ scanId }: { scanId: string }) {
     };
   }, [api, scanId, token]);
 
+  async function onDownload(format: ReportFormat) {
+    setDownloading(format);
+    setError(null);
+    try {
+      await download(
+        `/scans/${scanId}/report?format=${format}`,
+        `vibesec-scan-${scanId}.${format}`,
+      );
+    } catch (e) {
+      if (e instanceof ApiError) setError(e.message);
+    } finally {
+      setDownloading(null);
+    }
+  }
+
   async function onDelete() {
     if (!window.confirm("이 스캔과 업로드한 코드를 삭제할까요?")) return;
     try {
@@ -404,9 +429,31 @@ function ScanDetail({ scanId }: { scanId: string }) {
         title={scan.name}
         description={`${STATUS_LABEL[scan.status]} · 파일 ${scan.fileCount}개 · 요청 ${formatDate(scan.queuedAt)}${scan.finishedAt ? ` · 완료 ${formatDate(scan.finishedAt)}` : ""}`}
         actions={
-          <Button variant="danger" onClick={onDelete}>
-            삭제
-          </Button>
+          <>
+            {scan.status === "COMPLETED" ? (
+              <>
+                <Button
+                  variant="secondary"
+                  disabled={downloading !== null}
+                  onClick={() => onDownload("html")}
+                  title="요약·취약점 상세·추천 코드를 담은 HTML 보고서 (브라우저 인쇄로 PDF 저장 가능)"
+                >
+                  {downloading === "html" ? "만드는 중…" : "HTML 보고서"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={downloading !== null}
+                  onClick={() => onDownload("sarif")}
+                  title="GitHub Code Scanning·VS Code SARIF Viewer 용 SARIF 2.1.0 파일"
+                >
+                  {downloading === "sarif" ? "만드는 중…" : "SARIF"}
+                </Button>
+              </>
+            ) : null}
+            <Button variant="danger" onClick={onDelete}>
+              삭제
+            </Button>
+          </>
         }
       />
       <ErrorBox message={error} />

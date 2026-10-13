@@ -5,12 +5,21 @@ import type { Job } from 'bullmq';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../src/config.js';
 import type { Db } from '../src/db/pool.js';
-import type { AiVerifier } from '../src/pipeline/ai-verifier.js';
+import { AiVerifier } from '../src/pipeline/ai-verifier.js';
 import { runMaintenance } from '../src/pipeline/maintenance.js';
-import { processScan } from '../src/pipeline/process-scan.js';
+import { aiInputKey, processScan } from '../src/pipeline/process-scan.js';
 import { createScanQueue, type ScanJobData, type ScanQueue } from '../src/pipeline/queue.js';
 import { createScanWorker, handleScanJob } from '../src/pipeline/scan-worker.js';
-import { createTestDb, obliterateQueue, resetDb, TEST_PREFIX, testConfig } from './helpers.js';
+import { extractContext, extractSnippet } from '../src/scanner/snippet.js';
+import {
+  aiResponse,
+  createTestDb,
+  FakeAiClient,
+  obliterateQueue,
+  resetDb,
+  TEST_PREFIX,
+  testConfig,
+} from './helpers.js';
 
 const VULNERABLE = 'app.get("/u", (req, res) => db.query("SELECT * FROM users WHERE id = " + req.query.id));';
 
@@ -145,6 +154,115 @@ describe('실패 처리', () => {
       id,
     ]);
     expect(rows).toEqual([{ ai_verdict: 'UNVERIFIED', suggestion_status: 'NONE' }]);
+  });
+});
+
+describe('AI 판정 묶기·재사용', () => {
+  const SAFE = 'app.get("/u", (req, res) => db.query("SELECT * FROM users WHERE id = $1", [req.query.id]));';
+  const countingVerifier = () => {
+    const ai = new FakeAiClient(() => aiResponse({ verdict: 'CONFIRMED', severity: 'CRITICAL', suggestedCode: SAFE }));
+    return { ai, verifier: new AiVerifier(ai) };
+  };
+
+  async function scanFor(owner: number, files: Array<[string, string]>): Promise<number> {
+    const { rows } = await db.query<{ id: number }>(
+      "INSERT INTO scans (user_id, name, file_count) VALUES ($1, 'c', $2) RETURNING id",
+      [owner, files.length],
+    );
+    const id = rows[0]?.id as number;
+    for (const [path, content] of files) {
+      await db.query("INSERT INTO scan_files (scan_id, path, language, content) VALUES ($1, $2, 'javascript', $3)", [
+        id,
+        path,
+        content,
+      ]);
+    }
+    return id;
+  }
+
+  const verdicts = async (scanId: number) =>
+    (
+      await db.query(
+        `SELECT v.ai_verdict, v.suggestion_status, v.suggested_code, s.version
+           FROM vulnerabilities v LEFT JOIN suggestions s ON s.vulnerability_id = v.id
+          WHERE v.scan_id = $1 ORDER BY v.id`,
+        [scanId],
+      )
+    ).rows;
+
+  it('같은 입력의 후보(사본 파일)는 AI 를 한 번만 부르고 모두 같은 판정·추천을 받는다', async () => {
+    const id = await scanFor(userId, [
+      ['a.js', VULNERABLE],
+      ['copy/a.js', VULNERABLE],
+    ]);
+    const { ai, verifier } = countingVerifier();
+    await processScan(id, { db, verifier, maxAiCalls: 30 });
+    expect(ai.requests).toHaveLength(1);
+    const expected = { ai_verdict: 'CONFIRMED', suggestion_status: 'VALID', suggested_code: SAFE, version: 1 };
+    expect(await verdicts(id)).toEqual([expected, expected]);
+  });
+
+  it('같은 사용자가 같은 코드를 다시 올리면 이전 판정을 재사용하고, 다른 사용자에게는 재사용하지 않는다', async () => {
+    const { ai, verifier } = countingVerifier();
+    await processScan(await scanFor(userId, [['a.js', VULNERABLE]]), { db, verifier, maxAiCalls: 30 });
+    expect(ai.requests).toHaveLength(1);
+
+    const again = await scanFor(userId, [['renamed/b.js', VULNERABLE]]);
+    await processScan(again, { db, verifier, maxAiCalls: 30 });
+    expect(ai.requests).toHaveLength(1); // 호출 상한과 무관하게 재사용
+    expect(await verdicts(again)).toEqual([
+      { ai_verdict: 'CONFIRMED', suggestion_status: 'VALID', suggested_code: SAFE, version: 1 },
+    ]);
+
+    const { rows } = await db.query<{ id: number }>(
+      "INSERT INTO users (email, password_hash) VALUES ('other@example.com', 'x') RETURNING id",
+    );
+    await processScan(await scanFor(rows[0]?.id as number, [['a.js', VULNERABLE]]), { db, verifier, maxAiCalls: 30 });
+    expect(ai.requests).toHaveLength(2);
+  });
+
+  it('스캔 안의 다른 마이그레이션 파일에서 켠 RLS 를 반영한다', async () => {
+    const { rows } = await db.query<{ id: number }>(
+      "INSERT INTO scans (user_id, name, file_count) VALUES ($1, 'rls', 2) RETURNING id",
+      [userId],
+    );
+    const id = rows[0]?.id as number;
+    const files: Array<[string, string]> = [
+      ['supabase/migrations/001_orders.sql', 'create table public.orders (id bigint primary key);'],
+      ['supabase/migrations/002_rls.sql', 'alter table public.orders enable row level security;'],
+      ['supabase/migrations/003_logs.sql', 'create table public.logs (id bigint primary key);'],
+    ];
+    for (const [path, content] of files) {
+      await db.query("INSERT INTO scan_files (scan_id, path, language, content) VALUES ($1, $2, 'text', $3)", [
+        id,
+        path,
+        content,
+      ]);
+    }
+    await processScan(id, { db, verifier: null, maxAiCalls: 0 });
+    const found = await db.query(
+      `SELECT f.path, v.rule_code FROM vulnerabilities v JOIN scan_files f ON f.id = v.scan_file_id WHERE v.scan_id = $1`,
+      [id],
+    );
+    expect(found.rows).toEqual([{ path: 'supabase/migrations/003_logs.sql', rule_code: 'VS-OPEN-ACCESS' }]);
+  });
+
+  it('키는 줄 번호에 무관하고, 문맥이 바뀌면 달라진다', () => {
+    const fill = (n: number) => Array.from({ length: n }, (_, i) => `const filler${i % 3} = ${i % 3};`);
+    const key = (lines: string[]) => {
+      const content = lines.join('\n');
+      const line = lines.indexOf(VULNERABLE) + 1;
+      return aiInputKey({
+        ruleCode: 'VS-SQLI',
+        language: 'javascript',
+        message: 'm',
+        snippet: extractSnippet(content, line, line),
+        context: extractContext(content, line, line),
+      });
+    };
+    const base = key([...fill(30), VULNERABLE, ...fill(3)]);
+    expect(key([...fill(45), VULNERABLE, ...fill(3)])).toBe(base); // 위에 줄이 늘어도 ±12줄 문맥이 같으면 같은 키
+    expect(key([...fill(30), VULNERABLE, 'validate(req.query.id);', ...fill(2)])).not.toBe(base);
   });
 });
 

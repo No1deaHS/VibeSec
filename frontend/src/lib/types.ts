@@ -39,6 +39,10 @@ export interface Scan {
   progress?: { done: number; total: number } | null;
   /** 묶인 프로젝트 (추이 대시보드) */
   project?: { id: number; name: string } | null;
+  /** AI 검증 사용 여부 (false 면 코드가 외부 AI 로 전송되지 않은 스캔) */
+  aiEnabled: boolean;
+  /** 의존성 점검(OSV·npm 레지스트리 조회) 사용 여부 */
+  dependencyCheck: boolean;
 }
 
 export interface ProjectSummary {

@@ -8,6 +8,7 @@ import type { Language } from '../scanner/languages.js';
 import type { RuleCode, Severity } from '../scanner/rules.js';
 import { extractContext, extractSnippet } from '../scanner/snippet.js';
 import type { ProcessDeps } from './process-scan.js';
+import { recheckSuggestion } from './suggestion-check.js';
 
 interface PendingRow {
   id: number;
@@ -22,6 +23,7 @@ interface PendingRow {
   path: string;
   language: Language;
   content: string | null;
+  ai_enabled: boolean;
 }
 
 async function markFailed(db: Db, id: number, reason: string): Promise<void> {
@@ -35,10 +37,11 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
   const { db } = deps;
   const { rows } = await db.query<PendingRow>(
     `SELECT s.id, s.version, s.hint, v.id AS vulnerability_id, v.rule_code, v.severity, v.start_line, v.end_line,
-            v.message, f.path, f.language, f.content
+            v.message, f.path, f.language, f.content, sc.ai_enabled
        FROM suggestions s
        JOIN vulnerabilities v ON v.id = s.vulnerability_id
        JOIN scan_files f ON f.id = v.scan_file_id
+       JOIN scans sc ON sc.id = v.scan_id
       WHERE s.id = $1 AND s.status = 'PENDING'`,
     [suggestionId],
   );
@@ -46,6 +49,11 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
   if (!pending) return 'SKIPPED'; // 이미 처리됐거나 삭제됨
   if (!deps.verifier) {
     await markFailed(db, pending.id, 'AI 검증이 설정되지 않아 추천을 만들 수 없습니다');
+    return 'DONE';
+  }
+  // API 가 이미 막지만, 사용자가 AI 검증을 끈 스캔의 코드는 어떤 경로로도 외부 AI 에 보내지 않는다.
+  if (!pending.ai_enabled) {
+    await markFailed(db, pending.id, 'AI 검증을 끄고 점검한 스캔이라 추천을 만들 수 없습니다');
     return 'DONE';
   }
   if (pending.content === null) {
@@ -59,6 +67,7 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
       ORDER BY version DESC LIMIT 3`,
     [pending.vulnerability_id, pending.version],
   );
+  const content = pending.content;
   const result = await deps.verifier.verify(
     {
       ruleCode: pending.rule_code,
@@ -67,10 +76,23 @@ export async function regenerateSuggestion(suggestionId: number, deps: ProcessDe
       startLine: pending.start_line,
       endLine: pending.end_line,
       message: pending.message,
-      snippet: extractSnippet(pending.content, pending.start_line, pending.end_line),
-      context: extractContext(pending.content, pending.start_line, pending.end_line),
+      snippet: extractSnippet(content, pending.start_line, pending.end_line),
+      context: extractContext(content, pending.start_line, pending.end_line),
       previousSuggestions: previous.rows.map((r) => r.code),
       hint: pending.hint ?? undefined,
+      // 보관 원문은 시크릿이 가려져 있지만 줄 구조는 그대로라 같은 위치에 넣어 다시 검사할 수 있다.
+      recheck: (code) =>
+        recheckSuggestion(
+          {
+            path: pending.path,
+            language: pending.language,
+            content,
+            ruleCode: pending.rule_code,
+            startLine: pending.start_line,
+            endLine: pending.end_line,
+          },
+          code,
+        ),
     },
     pending.severity,
   );

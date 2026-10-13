@@ -1,10 +1,12 @@
 /**
  * 파일 단위 보안 분석기.
- * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 14종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * .env·SQL 마이그레이션·Firebase 규칙 같은 설정 파일은 baas.ts 에서 본다.
  */
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
 import type * as t from '@babel/types';
+import { clientSecretMessage, configFileFindings, exposedSecretEnv, type ProjectContext } from './baas.js';
 import { isAstLanguage, type Language, skipsNamedSecrets, usesJsx } from './languages.js';
 import { getRule, type RuleCode, type Severity } from './rules.js';
 import {
@@ -630,8 +632,39 @@ class FileAnalyzer {
     secretLines: Set<number>,
     /** false 면 이름 기반 시크릿(password = '…')을 보지 않는다 (테스트·번역 파일) */
     private readonly namedSecrets: boolean,
+    /** API 라우트·서버 폴더처럼 브라우저 번들에 들어가지 않는 파일 */
+    private readonly serverOnly = false,
   ) {
     this.secretLines = secretLines;
+  }
+
+  // VS-CLIENT-SECRET: process.env.NEXT_PUBLIC_…·import.meta.env.VITE_… 로 서버 전용 키를 읽는다.
+  memberExpression(path: AnyPath): void {
+    const name = envVariableName(path.node);
+    if (name && exposedSecretEnv(name)) this.reportClientSecret(name, path.node);
+  }
+
+  // VS-CLIENT-SECRET: SvelteKit 의 import { PUBLIC_… } from '$env/static/public'
+  importDeclaration(path: AnyPath): void {
+    const node = path.node as t.ImportDeclaration;
+    if (!/^\$env\/(?:static|dynamic)\/public$/.test(node.source.value)) return;
+    for (const spec of node.specifiers) {
+      if (spec.type !== 'ImportSpecifier') continue;
+      const name = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
+      if (exposedSecretEnv(name)) this.reportClientSecret(name, spec);
+    }
+  }
+
+  private reportClientSecret(name: string, node: t.Node): void {
+    // 서버 파일의 참조는 그 자체로는 번들에 들어가지 않지만, 이름이 공개용이라 클라이언트 코드에서 쓰는 순간 노출된다.
+    this.add(
+      'VS-CLIENT-SECRET',
+      node,
+      this.serverOnly ? 'MEDIUM' : 'HIGH',
+      this.serverOnly
+        ? `${clientSecretMessage(name)} (지금은 서버 파일이지만, 클라이언트 코드에서 이 이름을 쓰는 순간 번들에 들어갑니다)`
+        : clientSecretMessage(name),
+    );
   }
 
   add(rule: RuleCode, node: t.Node, confidence: Confidence, message: string): void {
@@ -1195,6 +1228,18 @@ class FileAnalyzer {
       this.checkWhere(path.get('value') as AnyPath, node);
       return;
     }
+    // OpenAI·Anthropic 등 SDK 는 키 노출을 막으려 브라우저 실행을 기본으로 막는다. 이 옵션은 그 보호를 끈다.
+    if (key === 'dangerouslyAllowBrowser' && isTrue(node.value)) {
+      if (this.namedSecrets) {
+        this.add(
+          'VS-CLIENT-SECRET',
+          node,
+          'HIGH',
+          'AI SDK 의 dangerouslyAllowBrowser 를 켜 브라우저에서 API 키로 직접 호출합니다. 방문자가 개발자 도구로 키를 꺼내 쓸 수 있으니 서버(API 라우트)를 거쳐 호출하세요.',
+        );
+      }
+      return;
+    }
     // swig·nunjucks { autoescape: false }, Handlebars { noEscape: true }
     if (
       (key === 'autoescape' && node.value.type === 'BooleanLiteral' && !node.value.value) ||
@@ -1515,6 +1560,14 @@ class FileAnalyzer {
     if (node.id.type === 'Identifier' && SENSITIVE_NAME.test(node.id.name)) {
       this.secretLiteral(node.id.name, path.get('init') as AnyPath);
     }
+    // const { NEXT_PUBLIC_OPENAI_API_KEY } = process.env
+    if (node.id.type === 'ObjectPattern' && node.init && isEnvObject(node.init)) {
+      for (const prop of node.id.properties) {
+        if (prop.type !== 'ObjectProperty' || prop.computed) continue;
+        const name = propName(prop.key);
+        if (name && exposedSecretEnv(name)) this.reportClientSecret(name, prop);
+      }
+    }
   }
 
   classProperty(path: AnyPath): void {
@@ -1538,6 +1591,24 @@ class FileAnalyzer {
     }
   }
 }
+
+/** process.env·import.meta.env 객체인지 */
+function isEnvObject(node: t.Node): boolean {
+  const chain = memberChain(node);
+  if (chain?.length === 2 && chain[0] === 'process' && chain[1] === 'env') return true;
+  return node.type === 'MemberExpression' && node.object.type === 'MetaProperty' && propertyName(node) === 'env';
+}
+
+/** process.env.X·process.env['X']·import.meta.env.X 의 X */
+function envVariableName(node: t.Node): string | null {
+  if (node.type !== 'MemberExpression' && node.type !== 'OptionalMemberExpression') return null;
+  const name = propertyName(node);
+  return name && isEnvObject(node.object) ? name : null;
+}
+
+/** 브라우저 번들에 들어가지 않는 서버 전용 위치 (API 라우트·서버 폴더·미들웨어·*.server.ts) */
+const SERVER_PATH =
+  /(^|\/)(?:pages\/api|app\/api|api|server|functions)\/|(^|\/)(?:route|middleware)\.[cm]?[jt]s$|\.server\.[cm]?[jt]sx?$/i;
 
 function dedupe(findings: Finding[]): Finding[] {
   const seen = new Set<string>();
@@ -1588,15 +1659,26 @@ export function parserOptions(path: string, language: Language, errorRecovery: b
   };
 }
 
-export function analyzeSource(path: string, content: string, language: Language): AnalysisResult {
+/**
+ * @param project 스캔 전체에서 모은 정보 (다른 마이그레이션 파일에서 RLS 를 켠 테이블 등). 없으면 파일 하나만 보고 판단한다.
+ */
+export function analyzeSource(
+  path: string,
+  content: string,
+  language: Language,
+  project?: ProjectContext,
+): AnalysisResult {
   // 테스트·번역 파일은 예시 계정·화면 문구가 많아 실제 키 형식(토큰·PEM 등)만 시크릿으로 본다.
   const namedSecrets = !skipsNamedSecrets(path);
   const secretFindings = secretTokenFindings(content, language, namedSecrets);
   const secretLines = new Set(secretFindings.map((f) => f.startLine));
   if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines, namedSecrets);
-  if (!isAstLanguage(language)) return { findings: dedupe(secretFindings), parseError: null };
+  if (!isAstLanguage(language)) {
+    return { findings: dedupe([...secretFindings, ...configFileFindings(path, content, project)]), parseError: null };
+  }
 
-  const result = analyzeScript(content, parserOptions(path, language, true), secretLines, namedSecrets);
+  const options = parserOptions(path, language, true);
+  const result = analyzeScript(content, options, secretLines, namedSecrets, SERVER_PATH.test(path));
   return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
 }
 
@@ -1606,6 +1688,7 @@ function analyzeScript(
   options: ParserOptions,
   secretLines: Set<number>,
   namedSecrets: boolean,
+  serverOnly = false,
 ): AnalysisResult {
   let ast: t.File;
   try {
@@ -1614,8 +1697,11 @@ function analyzeScript(
     return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
   try {
-    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets);
+    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets, serverOnly);
     traverse(ast, {
+      MemberExpression: (p) => analyzer.memberExpression(p as AnyPath),
+      OptionalMemberExpression: (p) => analyzer.memberExpression(p as AnyPath),
+      ImportDeclaration: (p) => analyzer.importDeclaration(p as AnyPath),
       CallExpression: (p) => analyzer.call(p as AnyPath),
       OptionalCallExpression: (p) => analyzer.call(p as AnyPath),
       NewExpression: (p) => analyzer.newExpression(p as AnyPath),
