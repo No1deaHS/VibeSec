@@ -221,6 +221,32 @@ describe('AI 판정 묶기·재사용', () => {
     expect(ai.requests).toHaveLength(2);
   });
 
+  it('스캔 안의 다른 마이그레이션 파일에서 켠 RLS 를 반영한다', async () => {
+    const { rows } = await db.query<{ id: number }>(
+      "INSERT INTO scans (user_id, name, file_count) VALUES ($1, 'rls', 2) RETURNING id",
+      [userId],
+    );
+    const id = rows[0]?.id as number;
+    const files: Array<[string, string]> = [
+      ['supabase/migrations/001_orders.sql', 'create table public.orders (id bigint primary key);'],
+      ['supabase/migrations/002_rls.sql', 'alter table public.orders enable row level security;'],
+      ['supabase/migrations/003_logs.sql', 'create table public.logs (id bigint primary key);'],
+    ];
+    for (const [path, content] of files) {
+      await db.query("INSERT INTO scan_files (scan_id, path, language, content) VALUES ($1, $2, 'text', $3)", [
+        id,
+        path,
+        content,
+      ]);
+    }
+    await processScan(id, { db, verifier: null, maxAiCalls: 0 });
+    const found = await db.query(
+      `SELECT f.path, v.rule_code FROM vulnerabilities v JOIN scan_files f ON f.id = v.scan_file_id WHERE v.scan_id = $1`,
+      [id],
+    );
+    expect(found.rows).toEqual([{ path: 'supabase/migrations/003_logs.sql', rule_code: 'VS-OPEN-ACCESS' }]);
+  });
+
   it('키는 줄 번호에 무관하고, 문맥이 바뀌면 달라진다', () => {
     const fill = (n: number) => Array.from({ length: n }, (_, i) => `const filler${i % 3} = ${i % 3};`);
     const key = (lines: string[]) => {

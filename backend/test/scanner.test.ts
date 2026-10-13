@@ -4,11 +4,12 @@ import { detects, evaluateBenchmark } from '../src/benchmark/evaluate.js';
 import { computeScore } from '../src/pipeline/scoring.js';
 import { normalizeUploadPath } from '../src/routes/scans.js';
 import { analyzeSource } from '../src/scanner/analyzer.js';
+import { collectRlsTables, exposedSecretEnv } from '../src/scanner/baas.js';
 import { classifyFile } from '../src/scanner/languages.js';
 import { isLikelySecretValue, maskSecrets } from '../src/scanner/secrets.js';
 import { extractContext } from '../src/scanner/snippet.js';
 
-describe('탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + 추가 사례)', () => {
+describe('탐지 정확도 벤치마크 (규칙 16종 × 취약·안전 사례)', () => {
   it.each(BENCHMARK_CASES.map((c) => [c.id, c] as const))('%s', (_id, testCase) => {
     expect(detects(testCase)).toBe(testCase.expected === 'vulnerable');
   });
@@ -120,6 +121,79 @@ describe('분석기', () => {
   it('.ts 파일의 <T> 형 변환을 JSX 로 오인하지 않는다', () => {
     const result = analyzeSource('a.ts', 'const n = <number>value;\nexport default n;', 'typescript');
     expect(result.parseError).toBeNull();
+  });
+});
+
+describe('바이브 코딩 스택 (VS-CLIENT-SECRET·VS-OPEN-ACCESS)', () => {
+  const rules = (path: string, code: string, language: Parameters<typeof analyzeSource>[2], project?: object) =>
+    analyzeSource(path, code, language, project)
+      .findings.filter((f) => f.ruleCode === 'VS-CLIENT-SECRET' || f.ruleCode === 'VS-OPEN-ACCESS')
+      .map((f) => ({ rule: f.ruleCode, line: f.startLine, confidence: f.confidence }));
+
+  it('공개 접두사 + 서버 전용 이름만 노출로 본다 (공개용으로 만든 키는 제외)', () => {
+    for (const name of [
+      'NEXT_PUBLIC_OPENAI_API_KEY',
+      'VITE_SUPABASE_SERVICE_ROLE_KEY',
+      'REACT_APP_STRIPE_SECRET_KEY',
+      'EXPO_PUBLIC_DATABASE_URL',
+      'NEXT_PUBLIC_ADMIN_PASSWORD',
+      'PUBLIC_ANTHROPIC_API_KEY',
+    ]) {
+      expect(exposedSecretEnv(name), name).toBe(true);
+    }
+    for (const name of [
+      'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+      'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+      'NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY',
+      'VITE_FIREBASE_API_KEY',
+      'NEXT_PUBLIC_MIN_PASSWORD_LENGTH',
+      'OPENAI_API_KEY', // 접두사 없음 = 서버 전용
+      'SUPABASE_SECRET_KEY',
+    ]) {
+      expect(exposedSecretEnv(name), name).toBe(false);
+    }
+  });
+
+  it('API 라우트·서버 폴더의 참조는 신뢰도를 낮추고, 테스트 파일의 dangerouslyAllowBrowser 는 보지 않는다', () => {
+    const code = 'const key = process.env.NEXT_PUBLIC_OPENAI_API_KEY;';
+    expect(rules('app/api/chat/route.ts', code, 'typescript')).toEqual([
+      { rule: 'VS-CLIENT-SECRET', line: 1, confidence: 'MEDIUM' },
+    ]);
+    expect(rules('components/Chat.tsx', code, 'typescript')).toEqual([
+      { rule: 'VS-CLIENT-SECRET', line: 1, confidence: 'HIGH' },
+    ]);
+    const sdk = 'new OpenAI({ apiKey: "test", dangerouslyAllowBrowser: true });';
+    expect(rules('src/chat.test.ts', sdk, 'typescript')).toEqual([]);
+  });
+
+  it('다른 마이그레이션 파일에서 RLS 를 켰으면 테이블 생성만으로는 탐지하지 않는다', () => {
+    const create = 'create table public.orders (id bigint primary key, user_id uuid references auth.users);';
+    const path = 'supabase/migrations/001_orders.sql';
+    expect(rules(path, create, 'text')).toEqual([{ rule: 'VS-OPEN-ACCESS', line: 1, confidence: 'MEDIUM' }]);
+    const rlsTables = collectRlsTables(['alter table orders enable row level security;']);
+    expect(rules(path, create, 'text', { rlsTables })).toEqual([]);
+  });
+
+  it('Firestore 하위 경로의 공개 읽기는 허용하고, 쓰기 if true 는 경로와 함께 알린다', () => {
+    const firestore = [
+      "rules_version = '2';",
+      'service cloud.firestore {',
+      '  match /databases/{database}/documents {',
+      '    match /posts/{postId} {',
+      '      allow read: if true;',
+      '      allow write: if true;',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    const findings = analyzeSource('firestore.rules', firestore, 'text').findings;
+    expect(findings.map((f) => f.startLine)).toEqual([6]);
+    expect(findings[0]?.message).toContain('/posts/{postId} 경로');
+  });
+
+  it('.sql·.rules 파일도 업로드해 점검한다', () => {
+    expect(classifyFile('supabase/migrations/001_init.sql')).toEqual({ language: 'text', skipReason: null });
+    expect(classifyFile('firestore.rules')).toEqual({ language: 'text', skipReason: null });
   });
 });
 

@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { type Db, withTransaction } from '../db/pool.js';
 import { analyzeSource, type Finding } from '../scanner/analyzer.js';
+import { collectRlsTables } from '../scanner/baas.js';
 import type { Language } from '../scanner/languages.js';
 import { type RuleCode, SEVERITY_RANK, type Severity } from '../scanner/rules.js';
 import { maskSecrets } from '../scanner/secrets.js';
@@ -151,10 +152,13 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
     )
   ).rows;
 
-  // 1) AST 분석
+  // 1) AST 분석 — 마이그레이션이 여러 파일이면 다른 파일에서 RLS 를 켠 테이블도 함께 본다.
+  const project = {
+    rlsTables: collectRlsTables(files.filter((f) => f.path.toLowerCase().endsWith('.sql')).map((f) => f.content)),
+  };
   const candidates: Candidate[] = [];
   for (const file of files) {
-    const result = analyzeSource(file.path, file.content, file.language);
+    const result = analyzeSource(file.path, file.content, file.language, project);
     await db.query('UPDATE scan_files SET status = $2, skip_reason = $3 WHERE id = $1', [
       file.id,
       result.parseError ? 'FAILED' : 'ANALYZED',

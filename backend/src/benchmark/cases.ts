@@ -5,7 +5,8 @@
  * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9)
  * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2)
  * + DVNA 에서 드러난 유형: EJS 출력·서명 키 고정·mathjs.eval (취약 4 + 안전 3)
- * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1) = 192 케이스.
+ * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1)
+ * + 바이브 코딩 스택: VS-CLIENT-SECRET (취약 6 + 안전 6), VS-OPEN-ACCESS (취약 7 + 안전 6) = 217 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -1970,5 +1971,280 @@ function preview(xmlText) {
   const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
   return doc.documentElement.nodeName;
 }`,
+  ),
+
+  // ── VS-CLIENT-SECRET (바이브 코딩 스택: 공개 접두사가 붙은 서버 전용 키) ──
+  v(
+    'VS-CLIENT-SECRET',
+    1,
+    'app/chat/page.tsx',
+    `
+'use client';
+import OpenAI from 'openai';
+const openai = new OpenAI({ apiKey: process.env.NEXT_PUBLIC_OPENAI_API_KEY, dangerouslyAllowBrowser: true });
+export default function Chat() {
+  return <button onClick={() => openai.responses.create({ model: 'gpt-5', input: 'hi' })}>보내기</button>;
+}`,
+  ),
+  v(
+    'VS-CLIENT-SECRET',
+    2,
+    'src/lib/supabaseAdmin.ts',
+    `
+import { createClient } from '@supabase/supabase-js';
+export const admin = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_SERVICE_ROLE_KEY);`,
+  ),
+  v(
+    'VS-CLIENT-SECRET',
+    3,
+    '.env.example',
+    `
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
+NEXT_PUBLIC_STRIPE_SECRET_KEY=`,
+  ),
+  v(
+    'VS-CLIENT-SECRET',
+    4,
+    'src/components/Assistant.jsx',
+    `
+import Anthropic from '@anthropic-ai/sdk';
+export function Assistant({ apiKey }) {
+  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+  return <Chat client={client} />;
+}`,
+  ),
+  v(
+    'VS-CLIENT-SECRET',
+    5,
+    'src/config.js',
+    `
+const { REACT_APP_GEMINI_API_KEY, REACT_APP_API_URL } = process.env;
+export const gemini = new GoogleGenerativeAI(REACT_APP_GEMINI_API_KEY);
+export const apiUrl = REACT_APP_API_URL;`,
+  ),
+  v(
+    'VS-CLIENT-SECRET',
+    6,
+    'src/lib/ai.ts',
+    `
+import { PUBLIC_OPENAI_API_KEY } from '$env/static/public';
+export const headers = { Authorization: 'Bearer ' + PUBLIC_OPENAI_API_KEY };`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    1,
+    'lib/supabase.ts',
+    `
+import { createClient } from '@supabase/supabase-js';
+export const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    2,
+    'app/api/chat/route.ts',
+    `
+import OpenAI from 'openai';
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const admin = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!);
+export async function POST(req: Request) {
+  const { input } = await req.json();
+  return Response.json(await openai.responses.create({ model: 'gpt-5', input }));
+}`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    3,
+    '.env.example',
+    `
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=
+NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=
+SUPABASE_SECRET_KEY=
+OPENAI_API_KEY=`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    4,
+    'src/ai.ts',
+    `
+import OpenAI from 'openai';
+export const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, dangerouslyAllowBrowser: false });`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    5,
+    'src/firebase.js',
+    `
+import { initializeApp } from 'firebase/app';
+export const app = initializeApp({
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+});
+export const recaptchaKey = import.meta.env.VITE_RECAPTCHA_SITE_KEY;`,
+  ),
+  s(
+    'VS-CLIENT-SECRET',
+    6,
+    'src/lib/password.ts',
+    `
+export const minPasswordLength = Number(process.env.NEXT_PUBLIC_MIN_PASSWORD_LENGTH ?? 8);
+export const signupUrl = process.env.NEXT_PUBLIC_SITE_URL + '/signup';`,
+  ),
+
+  // ── VS-OPEN-ACCESS (Supabase RLS·Firebase 보안 규칙) ──────────
+  v(
+    'VS-OPEN-ACCESS',
+    1,
+    'supabase/migrations/20260101000000_init.sql',
+    `
+create table public.profiles (
+  id uuid primary key references auth.users,
+  full_name text,
+  phone text
+);`,
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    2,
+    'supabase/migrations/20260102000000_todos.sql',
+    'alter table todos disable row level security;',
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    3,
+    'supabase/migrations/20260103000000_posts.sql',
+    `
+create table posts (id bigint primary key generated always as identity, user_id uuid references auth.users, body text);
+alter table posts enable row level security;
+create policy "Anyone can update posts" on posts for update using (true);`,
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    4,
+    'firestore.rules',
+    `
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if true;
+    }
+  }
+}`,
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    5,
+    'firestore.rules',
+    `
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if request.time < timestamp.date(2026, 11, 30);
+    }
+  }
+}`,
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    6,
+    'database.rules.json',
+    `
+{
+  "rules": {
+    ".read": true,
+    ".write": true
+  }
+}`,
+  ),
+  v(
+    'VS-OPEN-ACCESS',
+    7,
+    'storage.rules',
+    `
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    1,
+    'supabase/migrations/20260101000000_init.sql',
+    `
+create table public.profiles (id uuid primary key references auth.users, full_name text);
+alter table public.profiles enable row level security;
+create policy "Public profiles are viewable" on profiles for select using (true);
+create policy "Users update own profile" on profiles for update to authenticated using ((select auth.uid()) = id);`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    2,
+    'supabase/migrations/20260103000000_posts.sql',
+    `
+create table if not exists "public"."posts" (id bigint primary key, user_id uuid not null, body text);
+alter table "public"."posts" enable row level security;
+-- create policy "x" on posts for delete using (true);  (주석은 무시)
+create policy "Users delete own posts" on posts for delete to authenticated using (auth.uid() = user_id);
+create policy "Users insert own posts" on posts for insert to authenticated with check (auth.uid() = user_id);`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    3,
+    'db/schema.sql',
+    `
+CREATE TABLE users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  email VARCHAR(255) NOT NULL UNIQUE
+) ENGINE=InnoDB;`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    4,
+    'firestore.rules',
+    `
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(userId) { return request.auth != null && request.auth.uid == userId; }
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+    match /posts/{postId} {
+      allow read: if true;
+      allow create: if request.auth != null && request.resource.data.authorId == request.auth.uid;
+    }
+  }
+}`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    5,
+    'database.rules.json',
+    `
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "public": { ".read": true },
+    "users": {
+      "$uid": { ".read": "auth != null && auth.uid == $uid", ".write": "auth != null && auth.uid == $uid" }
+    }
+  }
+}`,
+  ),
+  s(
+    'VS-OPEN-ACCESS',
+    6,
+    'supabase/migrations/20260104000000_private.sql',
+    `
+create table private.audit_log (id bigint primary key, event text);
+create policy "Service role manages audit" on private.audit_log for all to service_role using (true);`,
   ),
 ];

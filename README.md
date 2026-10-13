@@ -6,7 +6,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 
 | 기능 | 내용 |
 |---|---|
-| F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 14종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
+| F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 16종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
 | F2. 결과 조회 | 보안 점수·심각도 분포, 취약점 목록·필터, 코드 하이라이팅, 원본↔추천 코드 비교, 채택/오탐 신고 피드백 |
 
 **2차 범위 (구현)**
@@ -22,6 +22,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | 외부 전송 고지·선택 | 업로드 화면에서 스캔마다 **AI 검증**(코드 조각 → Anthropic)을 켜고 끈다. 끈 스캔은 어떤 경로(추천 재생성 포함)로도 외부에 보내지 않는다. `/privacy` 데이터 처리 안내 |
 | AI 판정 묶기·재사용 | 같은 입력(규칙·코드·주변 문맥)의 후보는 AI 를 한 번만 부르고, 같은 사용자의 이전 스캔 판정을 재사용 (호출 상한 30건을 더 많은 후보에 씀) |
 | 추천 코드 재검사 | 추천 코드를 원래 자리에 끼워 넣고 같은 규칙으로 다시 분석 — 파일이 깨지거나 같은 취약점이 남으면 이유를 알려 1회 재요청, 그래도 남으면 채택 불가(INVALID) |
+| 바이브 코딩 스택 규칙 | 브라우저 번들에 들어가는 서버 키(`NEXT_PUBLIC_`·`VITE_` 비밀 키, `dangerouslyAllowBrowser`), Supabase RLS 미설정·`using (true)`, Firebase `if true`·테스트 모드 규칙 |
 
 미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
 
@@ -39,11 +40,11 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 
 | 폴더 | 내용 |
 |---|---|
-| `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
+| `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), Supabase·Firebase·공개 환경 변수(`baas.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 추천 코드 재검사(`suggestion-check.ts`), 점수 |
 | `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 (+ `/health`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
-| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 192건) |
+| `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 217건) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -148,7 +149,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 ---
 
-## 탐지 규칙 (14종, OWASP Top 10 2021)
+## 탐지 규칙 (16종, OWASP Top 10 2021)
 
 | 코드 | 취약점 | OWASP | CWE | 기본 심각도 |
 |---|---|---|---|---|
@@ -166,8 +167,12 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | VS-REDIRECT | Open Redirect | A01 | CWE-601 | MEDIUM |
 | VS-EVAL | eval 등 동적 코드 실행 | A03 | CWE-95 | HIGH |
 | VS-XXE | XML External Entity (libxmljs `noent`·`dtdload`) | A05 | CWE-611 | HIGH |
+| VS-CLIENT-SECRET | 브라우저에 노출되는 서버 전용 키 (`NEXT_PUBLIC_`·`VITE_`·`REACT_APP_`·`EXPO_PUBLIC_` 비밀 키, AI SDK `dangerouslyAllowBrowser`) | A01 | CWE-200 | CRITICAL |
+| VS-OPEN-ACCESS | DB 접근 규칙 미설정 (Supabase RLS 미설정·해제·`using (true)` 정책, Firebase `if true`·테스트 모드·`{document=**}` 에 로그인만 검사) | A01 | CWE-862 | CRITICAL |
 
-분석 대상: JS/TS(`.js .jsx .mjs .cjs .ts .tsx`)와 HTML·서버 템플릿(`.html .htm .ejs .hbs .pug .njk` 의 `<script>`·이벤트 속성·`javascript:` URL, 템플릿 원문 출력 `<%- %>`·`{{{ }}}`·`!{}`·`!=`·`| safe`)은 AST 분석, 설정 파일(`.env .json .yml .py …`)은 하드코딩 시크릿만 검사합니다. 테스트 코드(`test/`, `*.spec.ts` 등)와 번역 파일(`i18n/`, `locales/` 등)은 예시 계정·화면 문구가 많아 `password = '…'` 같은 이름 기반 시크릿은 건너뛰고, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)만 탐지합니다. `session({ secret })`·`cookieParser()`·`jwt.sign/verify`·`createHmac` 의 키 자리에 넣은 고정 문자열은 `'keyboard cat'` 같은 예제 값이어도 시크릿으로 봅니다.
+Supabase RLS 는 같은 스캔의 다른 마이그레이션 파일에서 켠 테이블도 반영하고, `supabase/` 경로이거나 RLS·`auth.uid()` 를 쓰는 SQL 에서만 "RLS 미설정"을 봅니다(MySQL 스키마 등 제외).
+
+분석 대상: JS/TS(`.js .jsx .mjs .cjs .ts .tsx`)와 HTML·서버 템플릿(`.html .htm .ejs .hbs .pug .njk` 의 `<script>`·이벤트 속성·`javascript:` URL, 템플릿 원문 출력 `<%- %>`·`{{{ }}}`·`!{}`·`!=`·`| safe`)은 AST 분석, Supabase 마이그레이션(`.sql`)·Firebase 규칙(`firestore.rules`·`storage.rules`·`database.rules.json`)은 접근 규칙, 설정 파일(`.env .json .yml .py …`)은 하드코딩 시크릿과 공개 접두사가 붙은 비밀 키 이름을 검사합니다. 테스트 코드(`test/`, `*.spec.ts` 등)와 번역 파일(`i18n/`, `locales/` 등)은 예시 계정·화면 문구가 많아 `password = '…'` 같은 이름 기반 시크릿은 건너뛰고, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)만 탐지합니다. `session({ secret })`·`cookieParser()`·`jwt.sign/verify`·`createHmac` 의 키 자리에 넣은 고정 문자열은 `'keyboard cat'` 같은 예제 값이어도 시크릿으로 봅니다.
 
 > HTML 은 인라인 `<script>` 블록, `onclick="…"` 같은 이벤트 속성, `href="javascript:…"` URL 의 코드를 JavaScript 로 분석하고, 줄·열은 원본 HTML 기준으로 표시합니다(`&quot;` 같은 문자 참조를 풀어도 위치 유지). `src=` 로 불러오는 외부 스크립트는 그 파일을 함께 올리면 따로 분석됩니다. JS 에서 `a.href`·`setAttribute('href' | 'onclick' | 'srcdoc', …)` 에 사용자 입력을 넣어 `javascript:` URL 이 될 수 있는 경우도 VS-XSS 로 탐지합니다. `<script>` 안의 서버 템플릿 태그(`<%= %>`·`{{ }}`·`{% %}`)는 같은 길이의 식별자로 바꿔 구문 분석합니다. 템플릿 원문 출력 중 `include`·레이아웃 본문(`<%- body %>`·`{{{body}}}`)은 제외합니다. Vue·Angular 템플릿 문법(`@click`, `(click)`, `v-html`)과 Pug 의 `script.` 블록은 분석하지 않습니다. 512KB 를 넘는 파일은 번들·외부 라이브러리로 보고 분석하지 않습니다.
 
@@ -186,7 +191,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
 
-현재 벤치마크 결과: 14종 · 192건 · Precision 100% · Recall 100%.
+현재 벤치마크 결과: 16종 · 217건 · Precision 100% · Recall 100%.
 > ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 그래서 아래 외부 검증을 함께 봅니다.
 
 ### 외부 검증 (공개 취약 프로젝트)
@@ -223,10 +228,10 @@ npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처�
 npm run lint && npm run typecheck
 ```
 
-- `test/scanner.test.ts`: 벤치마크 192건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
+- `test/scanner.test.ts`: 벤치마크 217건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, Supabase·Firebase·공개 환경 변수, 경로 검증, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·추천 코드 재검사·UNVERIFIED 폴백
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증 선택, 권한(404)·검증·413·429
-- `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 복구·정리 작업
+- `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
 

@@ -29,6 +29,8 @@ const TEXT_EXT = new Set([
   '.tf',
   '.xml',
   '.gradle',
+  '.sql', // Supabase 마이그레이션 (RLS)
+  '.rules', // firestore.rules·storage.rules
 ]);
 const SKIP_DIRS = ['node_modules/', 'dist/', 'build/', '.next/', 'vendor/', '.git/', 'coverage/'];
 const LOCK_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'composer.lock']);

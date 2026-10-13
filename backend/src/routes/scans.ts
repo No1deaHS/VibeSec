@@ -203,7 +203,7 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       });
       if (!files.some((f) => f.status === 'PENDING')) {
         throw validationError(
-          '분석할 수 있는 파일이 없습니다. 지원 형식: .js .jsx .ts .tsx .mjs .cjs .html .ejs .hbs .pug .njk (AST 분석), .env .json .yml 등 (시크릿 검사)',
+          '분석할 수 있는 파일이 없습니다. 지원 형식: .js .jsx .ts .tsx .mjs .cjs .html .ejs .hbs .pug .njk (AST 분석), .sql .rules (Supabase·Firebase 접근 규칙), .env .json .yml 등 (시크릿 검사)',
         );
       }
 

@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (14종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (16종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -22,7 +22,9 @@ export type RuleCode =
   | 'VS-JWT'
   | 'VS-REDIRECT'
   | 'VS-EVAL'
-  | 'VS-XXE';
+  | 'VS-XXE'
+  | 'VS-CLIENT-SECRET'
+  | 'VS-OPEN-ACCESS';
 
 export type OwaspCategory = 'A01' | 'A02' | 'A03' | 'A04' | 'A05' | 'A06' | 'A07' | 'A08' | 'A09' | 'A10';
 
@@ -440,6 +442,80 @@ const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: fals
 - libxmljs 의 \`noent\`·\`dtdload\` 옵션을 켜지 않는다.
 - 꼭 DTD 가 필요하면 \`nonet: true\` 로 네트워크 접근을 막고 입력 크기를 제한한다.
 - 가능하면 JSON 처럼 엔티티가 없는 형식을 쓴다.`,
+  },
+  {
+    code: 'VS-CLIENT-SECRET',
+    name: '브라우저에 노출되는 서버 전용 키',
+    owasp: 'A01',
+    cwe: 'CWE-200',
+    severity: 'CRITICAL',
+    languages: [...JS_TS, 'text'],
+    description:
+      'NEXT_PUBLIC_·VITE_ 같은 공개 접두사를 붙인 비밀 키나 dangerouslyAllowBrowser 로 브라우저에서 쓰는 AI 키는 빌드 결과에 그대로 들어가 방문자 누구나 꺼내 쓸 수 있습니다.',
+    guideMd: `## 위험 시나리오
+개발자 도구에서 번들을 열어 \`sk-...\`·\`service_role\` 키를 복사한 뒤, AI API 요금을 대신 쓰거나 RLS 를 우회해 Supabase 데이터를 모두 읽고 지웁니다. 공개 접두사가 붙은 값은 **빌드할 때 자바스크립트 파일에 문자열로 박히므로** .env 를 커밋하지 않아도 노출됩니다.
+
+## 취약한 코드
+\`\`\`js
+// .env: NEXT_PUBLIC_OPENAI_API_KEY=sk-...   /   VITE_SUPABASE_SERVICE_ROLE_KEY=...
+const openai = new OpenAI({ apiKey: process.env.NEXT_PUBLIC_OPENAI_API_KEY, dangerouslyAllowBrowser: true });
+const admin = createClient(url, import.meta.env.VITE_SUPABASE_SERVICE_ROLE_KEY);
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+// app/api/chat/route.ts — 서버에서만 키를 쓰고, 브라우저는 이 API 를 호출한다
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// 브라우저에는 공개용 키만 (RLS 로 보호)
+const supabase = createClient(url, process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
+\`\`\`
+
+## 체크리스트
+- 비밀 키(secret·service_role·AI API 키·DB 주소)에는 \`NEXT_PUBLIC_\`·\`VITE_\`·\`REACT_APP_\`·\`EXPO_PUBLIC_\` 접두사를 붙이지 않는다.
+- AI SDK 의 \`dangerouslyAllowBrowser: true\` 를 쓰지 말고 서버 라우트를 거쳐 호출한다.
+- 브라우저에는 Supabase anon·publishable 키, Stripe publishable 키처럼 공개용으로 만든 키만 둔다.
+- 이미 배포했다면 키를 즉시 폐기·재발급한다 (번들·CDN 캐시에 남아 있다).`,
+  },
+  {
+    code: 'VS-OPEN-ACCESS',
+    name: 'DB 접근 규칙 미설정 (Supabase RLS·Firebase 규칙)',
+    owasp: 'A01',
+    cwe: 'CWE-862',
+    severity: 'CRITICAL',
+    languages: ['text'],
+    description:
+      'Supabase 테이블에 RLS 를 켜지 않거나 using (true) 정책을 두면, 또는 Firebase 규칙을 if true·테스트 모드로 두면 브라우저에 공개된 키만으로 누구나 전체 데이터를 읽고 고칠 수 있습니다.',
+    guideMd: `## 위험 시나리오
+앱 번들에 들어 있는 Supabase anon 키나 Firebase 설정으로 REST API 를 직접 호출해 다른 사용자의 개인정보를 내려받고, 데이터를 바꾸거나 지웁니다. 화면에서 막아 둔 기능도 DB 규칙이 열려 있으면 소용없습니다.
+
+## 취약한 코드
+\`\`\`sql
+create table public.profiles (id uuid primary key, email text, phone text);  -- RLS 미설정
+create policy "anyone can update" on posts for update using (true);
+\`\`\`
+\`\`\`
+// firestore.rules
+match /{document=**} { allow read, write: if true; }
+match /{document=**} { allow read, write: if request.time < timestamp.date(2026, 12, 1); } // 테스트 모드
+\`\`\`
+
+## 안전한 코드
+\`\`\`sql
+alter table public.profiles enable row level security;
+create policy "본인 프로필만 조회" on profiles for select to authenticated using ((select auth.uid()) = id);
+create policy "본인 글만 수정" on posts for update to authenticated using ((select auth.uid()) = user_id);
+\`\`\`
+\`\`\`
+// firestore.rules
+match /users/{userId} { allow read, write: if request.auth != null && request.auth.uid == userId; }
+\`\`\`
+
+## 체크리스트
+- Supabase 의 public 스키마 테이블은 만들 때 바로 \`enable row level security\` 를 켠다.
+- 수정·삭제 정책은 \`using (true)\` 대신 행 소유자 조건(\`auth.uid() = user_id\`)으로 좁힌다.
+- Firebase 는 \`if true\`·테스트 모드(\`request.time <\`) 규칙을 배포하지 않고, \`request.auth.uid\` 로 본인 데이터만 허용한다.
+- \`request.auth != null\` 만으로는 "로그인한 아무나" 모든 데이터에 접근할 수 있다.
+- Realtime Database 는 루트의 \`.read\`·\`.write\` 를 \`true\` 로 두지 않는다 (아래 경로 전체에 적용된다).`,
   },
 ];
 
