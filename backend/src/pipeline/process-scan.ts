@@ -9,6 +9,7 @@ import { SEVERITY_RANK } from '../scanner/rules.js';
 import { maskSecrets } from '../scanner/secrets.js';
 import { extractContext, extractSnippet } from '../scanner/snippet.js';
 import type { AiVerifier, VerifyResult } from './ai-verifier.js';
+import { notifyScan } from './scan-events.js';
 import { refreshScanSummary } from './scoring.js';
 
 export interface ProcessDeps {
@@ -46,8 +47,10 @@ async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<v
   await Promise.all(runners);
 }
 
-const setStage = (db: Db, scanId: number, stage: 'AST' | 'AI' | 'SCORE') =>
-  db.query('UPDATE scans SET stage = $2 WHERE id = $1', [scanId, stage]);
+async function setStage(db: Db, scanId: number, stage: 'AST' | 'AI' | 'SCORE'): Promise<void> {
+  await db.query('UPDATE scans SET stage = $2 WHERE id = $1', [scanId, stage]);
+  await notifyScan(db, { scanId });
+}
 
 export async function processScan(scanId: number, deps: ProcessDeps): Promise<ProcessOutcome> {
   const { db } = deps;
@@ -60,6 +63,7 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
   );
   // 이미 끝났거나 삭제된 스캔
   if (started.rowCount === 0) return 'SKIPPED';
+  await notifyScan(db, { scanId });
 
   // 재시도라면 이전 시도의 부분 결과를 지우고 다시 만든다.
   await db.query('DELETE FROM vulnerabilities WHERE scan_id = $1', [scanId]);
@@ -96,6 +100,8 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
           CONFIDENCE_RANK[a.finding.confidence] - CONFIDENCE_RANK[b.finding.confidence],
       )
       .slice(0, deps.maxAiCalls);
+    let done = 0;
+    await notifyScan(db, { scanId, done, total: targets.length });
     await mapLimit(targets, deps.aiConcurrency ?? 3, async (candidate) => {
       const { file, finding } = candidate;
       candidate.ai = await verifier.verify(
@@ -111,6 +117,7 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
         },
         finding.severity,
       );
+      await notifyScan(db, { scanId, done: ++done, total: targets.length });
     });
   }
 
@@ -118,11 +125,14 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
   await setStage(db, scanId, 'SCORE');
   await withTransaction(db, async (client) => {
     for (const { file, finding, ai } of candidates) {
-      await client.query(
+      const verified = ai !== null && ai.verdict !== 'UNVERIFIED';
+      const inserted = await client.query<{ id: number }>(
         `INSERT INTO vulnerabilities
            (scan_id, scan_file_id, rule_code, severity, start_line, end_line, start_col, end_col,
-            code_snippet, message, ai_verdict, ai_explanation, ai_model, suggested_code, suggestion_status, suggestion_error)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+            code_snippet, message, ai_verdict, ai_explanation, ai_model, suggested_code, suggestion_status, suggestion_error,
+            suggestion_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         RETURNING id`,
         [
           scanId,
           file.id,
@@ -140,8 +150,17 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
           ai?.suggestedCode ?? null,
           ai?.suggestionStatus ?? 'NONE',
           ai?.suggestionError ?? null,
+          verified ? 1 : null,
         ],
       );
+      // AI 가 판정한 항목은 추천 1번 버전을 남긴다 (재생성 이력의 시작)
+      if (verified && ai) {
+        await client.query(
+          `INSERT INTO suggestions (vulnerability_id, version, status, code, explanation, error, model, finished_at)
+           VALUES ($1, 1, $2, $3, $4, $5, $6, now())`,
+          [inserted.rows[0]?.id, ai.suggestionStatus, ai.suggestedCode, ai.explanation, ai.suggestionError, ai.model],
+        );
+      }
     }
     // 분석이 끝난 원문은 비밀번호·키 값을 가려서 보관한다. (하이라이팅에는 지장 없고, 실제 시크릿이 7일간 남지 않음)
     // 완료 트랜잭션 안에서 바꾸므로, 중간에 실패해 재시도할 때는 마스킹 전 원문으로 다시 분석한다.
@@ -156,6 +175,7 @@ export async function processScan(scanId: number, deps: ProcessDeps): Promise<Pr
       scanId,
     ]);
   });
+  await notifyScan(db, { scanId });
   return 'COMPLETED';
 }
 
@@ -166,6 +186,7 @@ export async function markScanRetrying(db: Db, scanId: number, reason: string): 
       WHERE id = $1 AND status IN ('QUEUED', 'RUNNING')`,
     [scanId, `재시도 대기: ${reason}`.slice(0, 1_000)],
   );
+  await notifyScan(db, { scanId });
 }
 
 export async function markScanFailed(db: Db, scanId: number, reason: string): Promise<void> {
@@ -174,6 +195,7 @@ export async function markScanFailed(db: Db, scanId: number, reason: string): Pr
       WHERE id = $1 AND status IN ('QUEUED', 'RUNNING')`,
     [scanId, reason.slice(0, 1_000)],
   );
+  await notifyScan(db, { scanId });
 }
 
 export async function scanExists(db: Db, scanId: number): Promise<boolean> {

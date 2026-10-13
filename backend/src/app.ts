@@ -1,3 +1,4 @@
+import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
@@ -6,10 +7,13 @@ import type { Config } from './config.js';
 import type { Db } from './db/pool.js';
 import { AppError, codeForStatus } from './lib/errors.js';
 import { JwtService } from './lib/jwt.js';
+import { RefreshTokenService } from './lib/refresh-tokens.js';
 import type { ScanQueue } from './pipeline/queue.js';
+import { ScanEventHub } from './pipeline/scan-events.js';
 import { registerAuth } from './plugins/auth.js';
 import { authRoutes } from './routes/auth.js';
 import { metricsRoutes } from './routes/metrics.js';
+import { projectRoutes } from './routes/projects.js';
 import { ruleRoutes } from './routes/rules.js';
 import { scanRoutes } from './routes/scans.js';
 import { vulnerabilityRoutes } from './routes/vulnerabilities.js';
@@ -65,6 +69,8 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
   });
 
   await app.register(rateLimit, { global: true, max: config.rateLimitMax, timeWindow: '1 minute' });
+  // Refresh Token 쿠키 읽기·쓰기 (서명 없이: 토큰 자체가 추측 불가능한 무작위 값이고 DB 해시로 검증한다)
+  await app.register(cookie);
 
   // ── OpenAPI (Swagger) ─────────────────────────────────
   await app.register(swagger, {
@@ -80,6 +86,7 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
         { name: '인증', description: '회원가입·로그인' },
         { name: '스캔', description: '코드 업로드와 비동기 스캔' },
         { name: '취약점', description: '탐지 결과 조회와 피드백' },
+        { name: '프로젝트', description: '같은 코드베이스의 스캔을 묶은 점수·취약점 추이' },
         { name: '가이드', description: '탐지 규칙과 개선 가이드' },
         { name: '지표', description: '탐지 정확도·채택률' },
       ],
@@ -93,6 +100,10 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
   const jwt = new JwtService(config.jwtSecret, config.jwtTtl);
   registerAuth(app, jwt);
 
+  // 스캔 진행 알림(LISTEN 연결)은 첫 SSE 구독 때 열고 서버가 닫힐 때 정리한다.
+  const events = new ScanEventHub(db, app.log);
+  app.addHook('onClose', async () => events.close());
+
   app.get('/health', { schema: { hide: true } }, async () => {
     await db.query('SELECT 1');
     return { data: { status: 'ok' } };
@@ -100,16 +111,24 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
 
   await app.register(
     async (api) => {
-      await api.register(authRoutes, { db, jwt, authRateLimitMax: config.authRateLimitMax });
+      await api.register(authRoutes, {
+        db,
+        jwt,
+        refreshTokens: new RefreshTokenService(db, config.refreshTtlDays),
+        authRateLimitMax: config.authRateLimitMax,
+        secureCookie: config.nodeEnv === 'production',
+      });
       await api.register(scanRoutes, {
         db,
         queue,
+        events,
         uploadMaxBytes: config.uploadMaxBytes,
         uploadMaxFiles: config.uploadMaxFiles,
         scanRateLimitMax: config.scanRateLimitMax,
         maxActiveScans: config.maxActiveScans,
       });
-      await api.register(vulnerabilityRoutes, { db });
+      await api.register(vulnerabilityRoutes, { db, queue, aiEnabled: Boolean(config.anthropicApiKey) });
+      await api.register(projectRoutes, { db });
       await api.register(ruleRoutes);
       await api.register(metricsRoutes, { db });
     },

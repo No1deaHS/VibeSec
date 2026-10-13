@@ -23,5 +23,7 @@ export async function runMaintenance(
         AND s.finished_at < now() - make_interval(days => $1)`,
     [retentionDays],
   );
+  // 만료된 Refresh Token 은 재사용 감지에도 쓸모가 없으므로 하루 지나면 지운다.
+  await db.query(`DELETE FROM refresh_tokens WHERE expires_at < now() - interval '1 day'`);
   return { requeued: stale.rowCount ?? 0, purged: purged.rowCount ?? 0 };
 }

@@ -16,7 +16,11 @@ import { extractContext, extractSnippet } from '../src/scanner/snippet.js';
 import { auth, createTestDb, resetDb, signup, testConfig } from './helpers.js';
 
 /** 큐에 넣기만 하고 처리하지 않는 가짜 큐 (스캔이 QUEUED 로 남는다) */
-const idleQueue: ScanQueue = { enqueue: async () => undefined, close: async () => undefined };
+const idleQueue: ScanQueue = {
+  enqueue: async () => undefined,
+  enqueueSuggestion: async () => undefined,
+  close: async () => undefined,
+};
 
 let config: Config;
 let db: Db;

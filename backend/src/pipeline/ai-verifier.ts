@@ -30,6 +30,10 @@ export interface VerifyInput {
   message: string;
   snippet: string; // 시크릿 마스킹 완료
   context: string; // 시크릿 마스킹 완료
+  /** 재생성: 이전에 제안한 수정 코드 (다른 대안을 받기 위해) */
+  previousSuggestions?: string[];
+  /** 재생성: 사용자가 바라는 수정 방향 (예: "외부 라이브러리 없이") */
+  hint?: string;
 }
 
 export type AiVerdict = 'CONFIRMED' | 'REJECTED' | 'UNVERIFIED';
@@ -103,6 +107,12 @@ export function buildPrompt(input: VerifyInput, feedback: string | null): string
     input.context,
     '</code>',
   ];
+  const previous = (input.previousSuggestions ?? []).filter((code) => code.trim());
+  if (previous.length) {
+    lines.push('', '이전에 제안한 수정 코드입니다. 같은 방식은 피하고 다른 대안을 제시하세요:');
+    for (const code of previous) lines.push('<code>', code, '</code>');
+  }
+  if (input.hint?.trim()) lines.push('', `사용자가 바라는 수정 방향: ${input.hint.trim()}`);
   if (feedback) lines.push('', `이전 응답 문제: ${feedback}`);
   return lines.join('\n');
 }

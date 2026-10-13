@@ -41,7 +41,9 @@ export async function createTestDb(config: Config): Promise<Db> {
 }
 
 export async function resetDb(db: Db): Promise<void> {
-  await db.query('TRUNCATE users, scans, scan_files, vulnerabilities RESTART IDENTITY CASCADE');
+  await db.query(
+    'TRUNCATE users, projects, scans, scan_files, vulnerabilities, suggestions, refresh_tokens RESTART IDENTITY CASCADE',
+  );
 }
 
 export async function obliterateQueue(config: Config): Promise<void> {
