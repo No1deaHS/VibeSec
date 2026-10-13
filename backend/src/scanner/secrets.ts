@@ -72,6 +72,9 @@ export function isLikelySecretValue(value: string): boolean {
   if (/^(?:true|false|null|undefined|none|password|secret|token)$/i.test(v)) return false;
   if (/^(.)\1+$/.test(v)) return false; // aaaaaaaa, ********
   if (/\s/.test(v)) return false; // 문장·메시지
+  // 번역 문구처럼 영문 밖 글자가 많은 값은 자연어다 (태국어·일본어는 띄어쓰기가 없어 위 검사로 걸러지지 않음).
+  const chars = [...v];
+  if (chars.filter((c) => /\P{ASCII}/u.test(c)).length >= Math.max(2, chars.length * 0.3)) return false;
   if (/^(?:https?:\/\/|\/|\.\/|\.\.\/|[a-z]:\\)/i.test(v)) return false; // URL·경로
   if (/[()[\]]/.test(v)) return false; // 함수 호출·인덱싱 표현식
   const hasLetter = /[A-Za-z]/.test(v);

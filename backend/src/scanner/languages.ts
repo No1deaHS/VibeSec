@@ -5,7 +5,11 @@ export type Language = 'javascript' | 'typescript' | 'html' | 'text';
 
 const JS_EXT = new Set(['.js', '.jsx', '.mjs', '.cjs']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
-const HTML_EXT = new Set(['.html', '.htm']);
+/** HTML 과 서버 템플릿 (<script>·이벤트 속성 분석 + 템플릿별 원문 출력 <%- %>·{{{ }}}·!{}·| safe 검사) */
+const HTML_EXT = new Set(['.html', '.htm', '.ejs', '.hbs', '.handlebars', '.pug', '.jade', '.njk', '.nunjucks']);
+
+/** 업로드 1개 파일 최대 크기. 넘으면 분석하지 않는다 (번들·외부 라이브러리가 대부분). */
+export const MAX_FILE_BYTES = 512 * 1024;
 const TEXT_EXT = new Set([
   '.json',
   '.yml',
@@ -59,11 +63,22 @@ export function classifyFile(path: string): FileClass {
 
 export const isAstLanguage = (language: Language): boolean => language === 'javascript' || language === 'typescript';
 
+const TEST_PATH =
+  /(^|\/)(?:tests?|__tests__|__mocks__|spec|cypress|e2e|fixtures?)\/|\.(?:spec|test|e2e)\.[cm]?[jt]sx?$/i;
+
+const LOCALE_PATH = /(^|\/)(?:i18n|l10n|locales?|langs?|translations?)\//i;
+
+/**
+ * 이름 기반 시크릿(password = '…')을 건너뛸 파일: 예시 계정이 많은 테스트 코드와,
+ * "비밀번호"·"토큰" 같은 화면 문구가 값인 번역 파일. 실제 키 형식(토큰·PEM 등)은 계속 탐지한다.
+ */
+export const skipsNamedSecrets = (path: string): boolean => TEST_PATH.test(path) || LOCALE_PATH.test(path);
+
 /**
  * JSX 구문을 켤지: .ts 에 JSX 를 켜면 `<T>expr` 형 변환을 파싱하지 못하고,
  * HTML 안의 <script> 는 일반 JS 라 JSX 가 필요 없다.
  */
 export function usesJsx(path: string): boolean {
   const ext = extname(path.slice(path.lastIndexOf('/') + 1));
-  return !['.ts', '.mts', '.cts', '.html', '.htm'].includes(ext);
+  return !['.ts', '.mts', '.cts'].includes(ext) && !HTML_EXT.has(ext);
 }

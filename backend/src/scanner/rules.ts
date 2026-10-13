@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (12종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (14종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -10,6 +10,7 @@ export const SEVERITY_RANK: Record<Severity, number> = { CRITICAL: 0, HIGH: 1, M
 
 export type RuleCode =
   | 'VS-SQLI'
+  | 'VS-NOSQL'
   | 'VS-CMDI'
   | 'VS-XSS'
   | 'VS-SECRET'
@@ -20,7 +21,8 @@ export type RuleCode =
   | 'VS-CORS'
   | 'VS-JWT'
   | 'VS-REDIRECT'
-  | 'VS-EVAL';
+  | 'VS-EVAL'
+  | 'VS-XXE';
 
 export type OwaspCategory = 'A01' | 'A02' | 'A03' | 'A04' | 'A05' | 'A06' | 'A07' | 'A08' | 'A09' | 'A10';
 
@@ -80,6 +82,37 @@ const rows = await db.query('SELECT * FROM users WHERE id = $1', [req.query.id])
 - 정렬 컬럼처럼 바인딩이 불가능한 부분은 허용 목록(allowlist)으로 검증한다.`,
   },
   {
+    code: 'VS-NOSQL',
+    name: 'NoSQL Injection',
+    owasp: 'A03',
+    cwe: 'CWE-943',
+    severity: 'HIGH',
+    languages: JS_TS,
+    description:
+      'MongoDB 조건에 요청 값을 그대로 넣거나 $where 에 문자열을 결합하면 연산자 주입·서버 측 JavaScript 실행으로 데이터를 우회 조회·변조할 수 있습니다.',
+    guideMd: `## 위험 시나리오
+JSON 본문 \`{"email": {"$ne": null}, "password": {"$ne": null}}\` 로 비밀번호 없이 로그인하거나,
+\`$where\` 에 \`' || sleep(5000) || '\` 를 넣어 DB 서버에서 임의 JavaScript 를 실행합니다.
+
+## 취약한 코드
+\`\`\`js
+const user = await User.findOne({ email: req.body.email, password: req.body.password });
+orders.find({ $where: \`this.orderId === '\${req.params.id}'\` });
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+const { email } = LoginSchema.parse(req.body); // zod 로 문자열만 허용
+const user = await User.findOne({ email: String(email) });
+orders.find({ orderId: String(req.params.id) });
+\`\`\`
+
+## 체크리스트
+- 조건 값은 스키마 검증(zod 등)이나 \`String()\`·\`Number()\` 로 원시 값만 허용한다.
+- \`$where\`·\`mapReduce\` 처럼 서버에서 JavaScript 를 실행하는 연산자는 쓰지 않는다.
+- Mongoose 는 \`sanitizeFilter\` 옵션이나 express-mongo-sanitize 로 \`$\` 로 시작하는 키를 제거한다.`,
+  },
+  {
     code: 'VS-CMDI',
     name: 'OS Command Injection',
     owasp: 'A03',
@@ -130,8 +163,9 @@ link.href = '/posts/' + encodeURIComponent(id); // 앞부분(경로·스킴)을 
 \`\`\`
 
 ## 체크리스트
-- 템플릿 엔진의 자동 이스케이프를 끄지 않는다.
+- 템플릿 엔진의 자동 이스케이프를 끄지 않는다 (swig·nunjucks \`autoescape: false\`, Handlebars \`noEscape: true\` 금지).
 - \`innerHTML\`, \`dangerouslySetInnerHTML\` 대신 \`textContent\`·JSX 바인딩을 쓴다.
+- Angular 의 \`bypassSecurityTrustHtml\` 등은 정화를 끄므로 사용자 데이터에 쓰지 않는다.
 - HTML을 꼭 넣어야 하면 DOMPurify 등으로 정화한다.
 - 링크 주소에 입력을 넣을 때는 \`http:\`·\`https:\` 스킴만 허용한다 (\`javascript:\` 차단).
 - \`onclick="…"\` 속성·\`setAttribute('onclick', …)\` 로 코드를 만들지 말고 \`addEventListener\` 를 쓴다.`,
@@ -323,6 +357,8 @@ const user = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] }
 
 ## 체크리스트
 - 인증에는 항상 \`verify\` 를 쓰고 허용 알고리즘을 명시한다.
+- 공개 키로 검증할 때는 \`algorithms: ['RS256']\` 처럼 고정해 RS256↔HS256 혼동 공격을 막는다.
+- \`express-jwt\` 는 \`algorithms\` 옵션이 필수인 최신 버전을, \`jws.verify\` 는 알고리즘 인자를 넣는 형태를 쓴다.
 - \`ignoreExpiration\` 은 끄지 않는다.`,
   },
   {
@@ -376,6 +412,34 @@ const result = evaluate(req.body.expression);     // 수식은 전용 파서(mat
 ## 체크리스트
 - \`eval\`, \`new Function\`, 문자열 \`setTimeout\` 을 쓰지 않는다.
 - \`vm\` 모듈은 보안 경계가 아니므로 신뢰할 수 없는 코드를 실행하지 않는다.`,
+  },
+  {
+    code: 'VS-XXE',
+    name: 'XML External Entity (XXE)',
+    owasp: 'A05',
+    cwe: 'CWE-611',
+    severity: 'HIGH',
+    languages: JS_TS,
+    description:
+      'XML 파서가 외부 엔티티를 치환하면 업로드한 XML 의 <!ENTITY> 로 서버 파일(/etc/passwd 등)을 읽거나 내부망에 요청을 보낼 수 있습니다.',
+    guideMd: `## 위험 시나리오
+\`<!DOCTYPE x [<!ENTITY f SYSTEM "file:///etc/passwd">]><name>&f;</name>\` 을 올리면 파싱 결과에 서버 파일 내용이 들어갑니다.
+
+## 취약한 코드
+\`\`\`js
+const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: true });
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+const doc = libxmljs.parseXmlString(req.files.xml.data.toString(), { noent: false, nonet: true });
+// 또는 외부 엔티티를 지원하지 않는 파서(fast-xml-parser, xml2js)를 쓴다.
+\`\`\`
+
+## 체크리스트
+- libxmljs 의 \`noent\`·\`dtdload\` 옵션을 켜지 않는다.
+- 꼭 DTD 가 필요하면 \`nonet: true\` 로 네트워크 접근을 막고 입력 크기를 제한한다.
+- 가능하면 JSON 처럼 엔티티가 없는 형식을 쓴다.`,
   },
 ];
 

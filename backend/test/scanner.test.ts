@@ -8,7 +8,7 @@ import { classifyFile } from '../src/scanner/languages.js';
 import { isLikelySecretValue, maskSecrets } from '../src/scanner/secrets.js';
 import { extractContext } from '../src/scanner/snippet.js';
 
-describe('탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5, HTML 사례 포함)', () => {
+describe('탐지 정확도 벤치마크 (규칙 14종 × 취약 5 + 안전 5 + 추가 사례)', () => {
   it.each(BENCHMARK_CASES.map((c) => [c.id, c] as const))('%s', (_id, testCase) => {
     expect(detects(testCase)).toBe(testCase.expected === 'vulnerable');
   });
@@ -99,6 +99,24 @@ describe('분석기', () => {
     expect(broken.parseError).toMatch(/^2행 onclick 속성 — 구문 분석 실패/);
   });
 
+  it('EJS 는 <%- %> 원문 출력을 원본 줄·열로 알려 주고, <script> 안의 템플릿 태그가 있어도 분석한다', () => {
+    const ejs = [
+      "<%- include('head') %>",
+      '<p>검색어: <%- output.searchTerm %> / <%= output.safe %></p>',
+      '<script>',
+      "  var api = '<%= baseUrl %>/users';",
+      '  var count = <%- JSON.stringify(total) %>;',
+      '</script>',
+    ].join('\n');
+    const result = analyzeSource('views/search.ejs', ejs, 'html');
+    expect(result.parseError).toBeNull();
+    // '<p>검색어: ' 8글자 뒤 9열, '  var count = ' 14글자 뒤 15열
+    expect(result.findings.map((f) => [f.startLine, f.startCol])).toEqual([
+      [2, 9],
+      [5, 15],
+    ]);
+  });
+
   it('.ts 파일의 <T> 형 변환을 JSX 로 오인하지 않는다', () => {
     const result = analyzeSource('a.ts', 'const n = <number>value;\nexport default n;', 'typescript');
     expect(result.parseError).toBeNull();
@@ -147,6 +165,20 @@ describe('시크릿 마스킹', () => {
   ])('자리표시자 "%s" 는 시크릿이 아니다', (value) => {
     expect(isLikelySecretValue(value)).toBe(false);
   });
+
+  it('번역 문구처럼 영문 밖 글자가 대부분인 값은 시크릿이 아니다 (비ASCII 기호 하나 섞인 비밀번호는 시크릿)', () => {
+    expect(isLikelySecretValue('กรุณาระบุรหัสผ่าน')).toBe(false);
+    expect(isLikelySecretValue('パスワードを入力してください')).toBe(false);
+    expect(isLikelySecretValue('0Y8rMnww$*9VFYE§59-!Fg1L6t')).toBe(true);
+  });
+
+  it('테스트·번역 파일은 이름 기반 시크릿만 건너뛰고 실제 키 형식은 계속 탐지한다', () => {
+    const token = ['gh', 'p_', 'B'.repeat(36)].join('');
+    const code = `const password = 'Fixture-Pass-2024';\nconst auth = '${token}';`;
+    const messages = (path: string) => analyzeSource(path, code, 'typescript').findings.map((f) => f.message);
+    expect(messages('test/api/login.spec.ts')).toEqual([expect.stringContaining('GitHub')]);
+    expect(messages('src/login.ts')).toHaveLength(2);
+  });
 });
 
 describe('업로드 파일 분류·경로 검증', () => {
@@ -158,6 +190,10 @@ describe('업로드 파일 분류·경로 검증', () => {
     ['deploy/values.yml', 'text'],
     ['site/index.html', 'html'],
     ['legacy/page.htm', 'html'],
+    ['views/app/products.ejs', 'html'],
+    ['views/profile.hbs', 'html'],
+    ['views/post.pug', 'html'],
+    ['views/comment.njk', 'html'],
   ])('%s → %s', (path, language) => {
     expect(classifyFile(path).language).toBe(language);
   });

@@ -11,6 +11,7 @@ import type { Db } from '../src/db/pool.js';
 import { AiVerifier } from '../src/pipeline/ai-verifier.js';
 import { createScanQueue, type ScanQueue } from '../src/pipeline/queue.js';
 import { createScanWorker, type ScanWorkerHandle } from '../src/pipeline/scan-worker.js';
+import { RULES } from '../src/scanner/rules.js';
 import {
   aiResponse,
   auth,
@@ -361,7 +362,7 @@ describe('코드 업로드 → 보안 스캔 → 결과 조회', () => {
 
   it('지표: 탐지 정확도와 채택률을 계산한다', async () => {
     const metrics = (await app.inject({ method: 'GET', url: '/api/v1/metrics', headers: auth(owner) })).json().data;
-    expect(metrics.detection).toMatchObject({ rulesCovered: 12, cases: BENCHMARK_CASES.length });
+    expect(metrics.detection).toMatchObject({ rulesCovered: RULES.length, cases: BENCHMARK_CASES.length });
     expect(metrics.detection.precision).toBeGreaterThanOrEqual(0.8);
     expect(metrics.detection.recall).toBeGreaterThanOrEqual(0.8);
     // 유효 추천: SQLI, EVAL, SECRET → 그중 1건 채택
@@ -484,7 +485,7 @@ describe('공통 규격', () => {
 
   it('규칙·가이드 API', async () => {
     const list = (await app.inject({ method: 'GET', url: '/api/v1/rules?owasp=A03' })).json().data;
-    expect(list.map((r: { code: string }) => r.code)).toEqual(['VS-SQLI', 'VS-CMDI', 'VS-XSS', 'VS-EVAL']);
+    expect(list.map((r: { code: string }) => r.code)).toEqual(['VS-SQLI', 'VS-NOSQL', 'VS-CMDI', 'VS-XSS', 'VS-EVAL']);
     const rule = (await app.inject({ method: 'GET', url: '/api/v1/rules/VS-JWT' })).json().data;
     expect(rule.guideMd).toContain('## 안전한 코드');
     expect((await app.inject({ method: 'GET', url: '/api/v1/rules/VS-NOPE' })).statusCode).toBe(404);

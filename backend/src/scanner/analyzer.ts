@@ -1,11 +1,11 @@
 /**
  * 파일 단위 보안 분석기.
- * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 12종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 14종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
  */
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
 import type * as t from '@babel/types';
-import { isAstLanguage, type Language, usesJsx } from './languages.js';
+import { isAstLanguage, type Language, skipsNamedSecrets, usesJsx } from './languages.js';
 import { getRule, type RuleCode, type Severity } from './rules.js';
 import {
   isLikelySecretValue,
@@ -24,6 +24,7 @@ import {
   leadingStatic,
   memberChain,
   propertyName,
+  requestChain,
   rootName,
   staticText,
   stringSegments,
@@ -56,6 +57,8 @@ type ModuleKey =
   | 'fs'
   | 'jsonwebtoken'
   | 'jose'
+  | 'express-jwt'
+  | 'jws'
   | 'cors'
   | 'node-serialize'
   | 'js-yaml'
@@ -64,6 +67,11 @@ type ModuleKey =
   | 'md5'
   | 'sha1'
   | 'vm'
+  | 'safe-eval'
+  | 'mathjs'
+  | 'libxmljs'
+  | 'express-session'
+  | 'cookie-parser'
   | 'v8'
   | 'http'
   | 'axios'
@@ -85,6 +93,8 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   'graceful-fs': 'fs',
   jsonwebtoken: 'jsonwebtoken',
   jose: 'jose',
+  'express-jwt': 'express-jwt',
+  jws: 'jws',
   cors: 'cors',
   '@fastify/cors': 'cors',
   'node-serialize': 'node-serialize',
@@ -98,6 +108,16 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   sha1: 'sha1',
   vm: 'vm',
   'node:vm': 'vm',
+  // "안전한 eval" 라이브러리: 샌드박스 탈출이 반복 보고되어 사용자 입력 실행은 eval 과 같게 본다.
+  notevil: 'safe-eval',
+  'safe-eval': 'safe-eval',
+  'static-eval': 'safe-eval',
+  mathjs: 'mathjs',
+  libxmljs: 'libxmljs',
+  libxmljs2: 'libxmljs',
+  'express-session': 'express-session',
+  'cookie-session': 'express-session',
+  'cookie-parser': 'cookie-parser',
   v8: 'v8',
   'node:v8': 'v8',
   http: 'http',
@@ -221,8 +241,26 @@ function isExplicitForeignImport(path: AnyPath, name: string): boolean {
   return decl.isVariableDeclarator() && requireSource((decl.node as t.VariableDeclarator).init) !== null;
 }
 
+/** (x as T)·x!·(x) 처럼 타입 표기만 덧붙인 식의 알맹이 */
+function unwrapNode(node: t.Node | null | undefined): t.Node | null {
+  let current = node ?? null;
+  while (
+    current &&
+    (current.type === 'TSAsExpression' ||
+      current.type === 'TSSatisfiesExpression' ||
+      current.type === 'TSNonNullExpression' ||
+      current.type === 'TSTypeAssertion' ||
+      current.type === 'TypeCastExpression' ||
+      current.type === 'ParenthesizedExpression')
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
 function resolveCallee(path: AnyPath, imports: Imports): Callee {
-  const callee = (path.node as t.CallExpression | t.NewExpression).callee as t.Node;
+  // (jws.verify as (…) => boolean)(token, key) 처럼 형 변환한 함수 호출도 원래 함수로 본다.
+  const callee = unwrapNode((path.node as t.CallExpression | t.NewExpression).callee as t.Node) as t.Node;
   if (callee.type === 'Identifier') {
     const named = imports.named.get(callee.name);
     if (named) return { module: named.module, fn: named.imported, root: callee.name };
@@ -272,6 +310,24 @@ const SQL_METHODS = new Set([
   'havingRaw',
   'orderByRaw',
   'joinRaw',
+]);
+/** MongoDB 드라이버·Mongoose 의 조건(filter)을 첫 인자로 받는 메서드 */
+const MONGO_METHODS = new Set([
+  'find',
+  'findOne',
+  'findOneAndUpdate',
+  'findOneAndDelete',
+  'findOneAndReplace',
+  'update',
+  'updateOne',
+  'updateMany',
+  'deleteOne',
+  'deleteMany',
+  'remove',
+  'replaceOne',
+  'countDocuments',
+  'count',
+  'exists',
 ]);
 /** SQL 키워드가 보일 때만 검사하는 범용 메서드 (sqlite: db.all/get/run/exec) */
 const SQL_KEYWORD_METHODS = new Set(['all', 'get', 'run', 'exec', 'prepare']);
@@ -371,6 +427,197 @@ function arrayHasLiteral(node: t.Node | null, value: string): boolean {
   );
 }
 
+/**
+ * 숫자·고정 상수로만 만든 값인지: Math.floor(Math.random() * 10).toString(), OPERATORS[i] (리터럴만 담은 const 배열)
+ * 처럼 외부 입력이 끼어들 수 없는 값.
+ */
+function isConstantValue(path: AnyPath | null | undefined, depth = 0): boolean {
+  if (!path?.node || depth > 4) return false;
+  if (isStaticValue(path) || isNumericSafe(path)) return true;
+  const node = path.node as t.Node;
+  if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression') {
+    const method = propertyName(node.callee);
+    const object = (path.get('callee') as AnyPath).get('object') as AnyPath;
+    return (method === 'toString' || method === 'toFixed') && isNumericSafe(object);
+  }
+  if (node.type === 'MemberExpression' && node.computed && node.object.type === 'Identifier') {
+    const binding = path.scope.getBinding(node.object.name);
+    const init = binding?.constant && binding.path.isVariableDeclarator() ? binding.path.node.init : null;
+    return (
+      init?.type === 'ArrayExpression' &&
+      init.elements.every((e) => e?.type === 'StringLiteral' || e?.type === 'NumericLiteral')
+    );
+  }
+  if (node.type === 'Identifier') {
+    const binding = path.scope.getBinding(node.name);
+    if (!binding?.constant || !binding.path.isVariableDeclarator()) return false;
+    return isConstantValue(binding.path.get('init') as AnyPath, depth + 1);
+  }
+  return false;
+}
+
+/** 문자열 결합의 모든 동적 부분이 숫자·고정 상수인 식 (eval('3*4+1') 처럼 입력이 없는 계산식) */
+function isConstantExpression(path: AnyPath): boolean {
+  if (isConstantValue(path)) return true;
+  const segments = stringSegments(path);
+  return !!segments && dynamicPaths(segments).every((p) => isConstantValue(p));
+}
+
+/** vm 샌드박스로 넘긴 객체: { … } · vm.createContext({ … }) · 그런 객체를 담은 변수 */
+function contextObject(path: AnyPath | undefined, depth = 0): AnyPath | null {
+  if (!path?.node || depth > 3) return null;
+  if (path.isObjectExpression()) return path;
+  if (path.isCallExpression()) return contextObject((path.get('arguments') as AnyPath[])[0], depth + 1);
+  if (path.isIdentifier()) {
+    const decl = path.scope.getBinding(path.node.name)?.path as AnyPath | undefined;
+    if (decl?.isVariableDeclarator()) return contextObject(decl.get('init') as AnyPath, depth + 1);
+  }
+  return null;
+}
+
+// ── 경로 검증 인식 (VS-PATH) ─────────────────────────────
+
+type Polarity = 'safe-if-true' | 'safe-if-false';
+const flip = (p: Polarity | null): Polarity | null =>
+  p === 'safe-if-true' ? 'safe-if-false' : p === 'safe-if-false' ? 'safe-if-true' : null;
+const TRAVERSAL_MARKERS = new Set(['..', '../', '..\\', '/', '\\']);
+const PATH_NORMALIZERS = new Set(['resolve', 'normalize', 'join', 'realpath', 'realpathSync']);
+
+/** a && b → [a, b] */
+const splitLogical = (node: t.Node, operator: '&&' | '||'): t.Node[] =>
+  node.type === 'LogicalExpression' && node.operator === operator
+    ? [...splitLogical(node.left, operator), ...splitLogical(node.right, operator)]
+    : [node];
+
+function exits(node: t.Statement): boolean {
+  if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') return true;
+  if (node.type !== 'BlockStatement') return false;
+  const last = node.body[node.body.length - 1];
+  return !!last && exits(last);
+}
+
+/** 경로 식이 참조하는 변수 이름 (변수 초기값이 참조하는 이름까지 한 단계) */
+function referencedNames(target: AnyPath): Set<string> {
+  const names = new Set<string>();
+  const collect = (p: AnyPath) => {
+    if (p.isIdentifier()) names.add(p.node.name);
+    p.traverse({
+      Identifier(inner: AnyPath) {
+        if (inner.isReferencedIdentifier()) names.add(inner.node.name);
+      },
+    });
+  };
+  collect(target);
+  for (const name of [...names]) {
+    const decl = target.scope.getBinding(name)?.path as AnyPath | undefined;
+    const init = decl?.isVariableDeclarator() ? (decl.get('init') as AnyPath) : null;
+    if (init?.node) collect(init);
+  }
+  return names;
+}
+
+/** path.resolve·normalize 로 정규화한 경로 변수인지 (원본 입력의 startsWith 검사는 ../ 로 우회된다) */
+function isNormalizedPath(node: t.Node, scope: AnyPath['scope']): boolean {
+  if (node.type !== 'Identifier') return false;
+  const decl = scope.getBinding(node.name)?.path as AnyPath | undefined;
+  const init = decl?.isVariableDeclarator() ? (decl.node as t.VariableDeclarator).init : null;
+  if (init?.type !== 'CallExpression') return false;
+  const chain = memberChain(init.callee) ?? (init.callee.type === 'Identifier' ? [init.callee.name] : null);
+  return PATH_NORMALIZERS.has(chain?.[chain.length - 1] ?? '');
+}
+
+/**
+ * 경로 검증 조건의 방향. 참일 때 안전: 정규화 경로의 startsWith(기준 폴더), 허용 목록 includes/has, isSafe…(x).
+ * 거짓일 때 안전: x.includes('..' | '/'), /\.\./.test(x).
+ */
+function pathGuardPolarity(node: t.Node, names: Set<string>, scope: AnyPath['scope']): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!')
+    return flip(pathGuardPolarity(node.argument, names, scope));
+  if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
+  const isSubject = (n: t.Node | null | undefined) => n?.type === 'Identifier' && names.has(n.name);
+  const args = node.arguments as t.Node[];
+  const callee = node.callee;
+  if (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') {
+    const method = propertyName(callee);
+    const object = callee.object;
+    if (method === 'startsWith' && isSubject(object) && isNormalizedPath(object, scope)) return 'safe-if-true';
+    if (method === 'includes' && isSubject(object) && TRAVERSAL_MARKERS.has(literalValue(args[0]) ?? '')) {
+      return 'safe-if-false';
+    }
+    if ((method === 'includes' || method === 'has') && args.some(isSubject)) return 'safe-if-true';
+    if (
+      method === 'test' &&
+      object.type === 'RegExpLiteral' &&
+      object.pattern.includes('\\.\\.') &&
+      args.some(isSubject)
+    ) {
+      return 'safe-if-false';
+    }
+  }
+  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
+  if (name && /^(?:is|validate|check)[A-Z]/.test(name) && args.some(isSubject)) return 'safe-if-true';
+  return null;
+}
+
+/** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
+function isPathGuarded(sink: AnyPath, target: AnyPath): boolean {
+  const names = referencedNames(target);
+  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope));
+}
+
+/** typeof x === 'string' 처럼 값이 원시 타입임을 확인하는 조건의 방향 (NoSQL 연산자 객체 차단) */
+function typeGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(typeGuardPolarity(node.argument, keys));
+  const keyOf = (n: t.Node) => (n.type === 'Identifier' ? n.name : (memberChain(n)?.join('.') ?? ''));
+  if (node.type === 'BinaryExpression' && ['===', '==', '!==', '!='].includes(node.operator)) {
+    const [typeOf, literal] = node.left.type === 'UnaryExpression' ? [node.left, node.right] : [node.right, node.left];
+    if (typeOf.type !== 'UnaryExpression' || typeOf.operator !== 'typeof' || !keys.has(keyOf(typeOf.argument)))
+      return null;
+    if (!['string', 'number', 'boolean'].includes(literalValue(literal) ?? '')) return null;
+    return node.operator.startsWith('!') ? 'safe-if-false' : 'safe-if-true';
+  }
+  // ObjectId.isValid(x), mongoose.isValidObjectId(x), validator.isMongoId(x)
+  if (node.type === 'CallExpression') {
+    const name = node.callee.type === 'Identifier' ? node.callee.name : propertyName(node.callee);
+    if (name && /^is[A-Z]/.test(name) && node.arguments.some((a) => keys.has(keyOf(a)))) return 'safe-if-true';
+  }
+  return null;
+}
+
+/**
+ * 사용 지점이 같은 함수 안의 if 문 검증으로 보호되는지.
+ * - if (검증) { 사용 } / if (위험) { … } else { 사용 }
+ * - if (위험) return; … 사용
+ */
+function isGuarded(sink: AnyPath, polarity: (n: t.Node) => Polarity | null): boolean {
+  let current: AnyPath = sink;
+  while (current.parentPath && !current.isFunction()) {
+    const parent = current.parentPath as AnyPath;
+    if (parent.isIfStatement()) {
+      const test = (parent.node as t.IfStatement).test;
+      if (current.key === 'consequent' && splitLogical(test, '&&').some((c) => polarity(c) === 'safe-if-true')) {
+        return true;
+      }
+      if (current.key === 'alternate' && splitLogical(test, '||').some((c) => polarity(c) === 'safe-if-false')) {
+        return true;
+      }
+    }
+    if (parent.isBlockStatement() || parent.isProgram()) {
+      const body = (parent.node as t.BlockStatement).body;
+      const before = body.slice(0, Math.max(body.indexOf(current.node as t.Statement), 0));
+      const earlyExit = before.some(
+        (stmt) =>
+          stmt.type === 'IfStatement' &&
+          exits(stmt.consequent) &&
+          splitLogical(stmt.test, '||').some((c) => polarity(c) === 'safe-if-false'),
+      );
+      if (earlyExit) return true;
+    }
+    current = parent;
+  }
+  return false;
+}
+
 // ── 분석기 ────────────────────────────────────────────────
 
 class FileAnalyzer {
@@ -381,6 +628,8 @@ class FileAnalyzer {
   constructor(
     private readonly imports: Imports,
     secretLines: Set<number>,
+    /** false 면 이름 기반 시크릿(password = '…')을 보지 않는다 (테스트·번역 파일) */
+    private readonly namedSecrets: boolean,
   ) {
     this.secretLines = secretLines;
   }
@@ -418,6 +667,7 @@ class FileAnalyzer {
     const callee = resolveCallee(path, this.imports);
     const args = path.get('arguments') as AnyPath[];
     this.checkSql(path, callee, args);
+    this.checkNoSql(path, callee, args);
     this.checkCommand(path, callee, args);
     this.checkXssCall(path, callee, args);
     this.checkPath(path, callee, args);
@@ -428,6 +678,57 @@ class FileAnalyzer {
     this.checkJwt(path, callee, args);
     this.checkRedirectCall(path, callee, args);
     this.checkEvalCall(path, callee, args);
+    this.checkHardcodedKey(callee, args);
+    this.checkXxe(path, callee, args);
+  }
+
+  // VS-XXE: libxmljs 의 noent(엔티티 치환)·dtdload(외부 DTD 로드)는 외부 엔티티로 서버 파일을 읽게 한다.
+  private checkXxe(path: AnyPath, callee: Callee, args: AnyPath[]): void {
+    if (callee.module !== 'libxmljs') return;
+    if (!['parseXml', 'parseXmlString', 'parseXmlAsync', 'parseXmlStringAsync'].includes(callee.fn)) return;
+    const options = unwrapNode(args[1]?.node);
+    const enabled = ['noent', 'dtdload'].filter((key) => isTrue(objectProp(options, key)));
+    if (enabled.length === 0) return;
+    const tainted = this.tainted(args[0]);
+    this.add(
+      'VS-XXE',
+      path.node,
+      tainted ? 'HIGH' : 'MEDIUM',
+      `XML 파서에 ${enabled.join('·')} 옵션을 켜 외부 엔티티로 서버 파일을 읽거나 내부망에 요청할 수 있습니다${tainted ? ' (사용자가 보낸 XML)' : ''}.`,
+    );
+  }
+
+  /**
+   * VS-SECRET (서명·암호 키 인자): session({ secret: 'keyboard cat' }) 처럼 키 자리에 고정 문자열을 넣은 경우.
+   * 시크릿처럼 보이지 않는 예제 값이어도 누구나 아는 키라 세션·토큰을 위조할 수 있다.
+   */
+  private checkHardcodedKey(callee: Callee, args: AnyPath[]): void {
+    if (!this.namedSecrets) return;
+    const { module, fn } = callee;
+    let key: AnyPath | null | undefined = null;
+    let label = '';
+    if (module === 'express-session' && fn === 'default') {
+      key = objectPropPath(args[0], 'secret') ?? objectPropPath(args[0], 'keys');
+      label = '세션 서명 키';
+    } else if (module === 'cookie-parser' && fn === 'default') {
+      key = args[0];
+      label = '쿠키 서명 키';
+    } else if (module === 'jsonwebtoken' && (fn === 'sign' || fn === 'verify')) {
+      key = args[1];
+      label = 'JWT 서명 키';
+    } else if (module === 'crypto' && ['createHmac', 'createCipheriv', 'createDecipheriv'].includes(fn)) {
+      key = args[1];
+      label = fn === 'createHmac' ? 'HMAC 키' : '암호화 키';
+    }
+    if (!key?.node) return;
+    const candidates = key.isArrayExpression() ? (key.get('elements') as AnyPath[]) : [key];
+    for (const candidate of candidates) {
+      const value = literalValue(candidate.node);
+      const loc = candidate.node?.loc;
+      if (!value || !loc || this.secretLines.has(loc.start.line)) continue;
+      this.secretLines.add(loc.start.line);
+      this.add('VS-SECRET', candidate.node, 'MEDIUM', `${label}를 코드에 고정했습니다: ${maskValue(value)}`);
+    }
   }
 
   // VS-SQLI
@@ -460,6 +761,56 @@ class FileAnalyzer {
     if (!keywordOnly && this.tainted(arg)) {
       this.add('VS-SQLI', path.node, 'HIGH', `사용자 입력이 SQL 문으로 ${callee.fn}()에 그대로 전달됩니다.`);
     }
+  }
+
+  // VS-NOSQL (연산자 주입): coll.findOne({ email: req.body.email }) 에 {"$ne": null} 이 들어오면 조건이 무력화된다.
+  private checkNoSql(path: AnyPath, callee: Callee, args: AnyPath[]): void {
+    if (!MONGO_METHODS.has(callee.fn) || callee.module !== null) return;
+    const calleeNode = unwrapNode((path.node as t.CallExpression).callee);
+    if (calleeNode?.type !== 'MemberExpression' && calleeNode?.type !== 'OptionalMemberExpression') return;
+    // 조건+변경 두 인자를 받는 MongoDB update 와 달리 user.update({ … }) 는 ORM 인스턴스의 값 변경이다.
+    if (/update|replace/i.test(callee.fn) && args.length < 2) return;
+    const filter = args[0];
+    if (!filter?.isObjectExpression()) return;
+    // Sequelize·Prisma·TypeORM 은 { where: … } 로 조건을 받고 "$ne" 같은 연산자 문자열을 해석하지 않는다.
+    if (args.some((a) => a.isObjectExpression() && objectProp(a.node, 'where'))) return;
+    for (const prop of filter.get('properties') as AnyPath[]) {
+      if (!prop.isObjectProperty() || prop.node.computed) continue;
+      const value = prop.get('value') as AnyPath;
+      const chain = requestChain(value);
+      // body(JSON)·query(qs) 는 객체가 들어올 수 있다. params·headers 는 항상 문자열이다.
+      const part = chain && (chain[1] === 'request' || chain[1] === 'req' ? chain[2] : chain[1]);
+      if (!chain || (part !== 'body' && part !== 'query')) continue;
+      // if (typeof req.body.id !== 'string') return; 처럼 원시 타입을 확인했으면 안전
+      const keys = new Set([
+        chain.join('.'),
+        value.isIdentifier() ? value.node.name : (memberChain(value.node)?.join('.') ?? ''),
+      ]);
+      if (!isGuarded(path, (n) => typeGuardPolarity(n, keys))) {
+        this.add(
+          'VS-NOSQL',
+          path.node,
+          'HIGH',
+          `요청 값(${chain.join('.')})을 가공 없이 조건에 넣어 {"$ne": null} 같은 연산자 주입이 가능합니다.`,
+        );
+        return;
+      }
+    }
+  }
+
+  // VS-NOSQL ($where): MongoDB 서버에서 JavaScript 로 실행되는 조건
+  private checkWhere(value: AnyPath, node: t.Node): void {
+    if (!value.node || value.isFunction() || isStaticValue(value)) return;
+    const segments = stringSegments(value);
+    const dynamic = segments ? dynamicPaths(segments).filter((p) => !isStaticValue(p) && !isNumericSafe(p)) : [value];
+    if (dynamic.length === 0) return;
+    const tainted = dynamic.some((p) => this.tainted(p));
+    this.add(
+      'VS-NOSQL',
+      node,
+      tainted ? 'HIGH' : 'MEDIUM',
+      `$where 에 ${tainted ? '사용자 입력' : '동적 값'}을 결합해 MongoDB 서버에서 JavaScript 로 실행됩니다. 일반 조건 연산자를 쓰세요.`,
+    );
   }
 
   // VS-CMDI
@@ -521,6 +872,19 @@ class FileAnalyzer {
           path.node,
           this.tainted(arg) ? 'HIGH' : 'MEDIUM',
           'document.write 로 동적 HTML 을 출력합니다.',
+        );
+      }
+      return;
+    }
+    // Angular: DomSanitizer.bypassSecurityTrustHtml(x) 는 기본 정화를 끄고 값을 그대로 신뢰한다.
+    if (/^bypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)$/.test(callee.fn)) {
+      if (arg?.node && !isStaticValue(arg) && !isSanitizerCall(arg.node)) {
+        const tainted = this.tainted(arg);
+        this.add(
+          'VS-XSS',
+          path.node,
+          tainted ? 'HIGH' : 'MEDIUM',
+          `${callee.fn} 로 Angular 의 HTML 정화를 끄고 ${tainted ? '사용자 입력' : '동적 값'}을 그대로 신뢰합니다.`,
         );
       }
       return;
@@ -638,12 +1002,22 @@ class FileAnalyzer {
     );
   }
 
+  /** 사용자 입력이 섞인 경로이고, 허용 목록 조건식이나 감싼 if 문의 경로 검증으로 보호되지 않았는지 */
+  private unguardedPath(sink: AnyPath, target: AnyPath): boolean {
+    if (!this.tainted(target) || isPathGuarded(sink, target)) return false;
+    // `${id}.${ext}` 에서 입력 부분(ext)이 모두 `list.includes(v) ? v : 'jpg'` 처럼 검증된 값이면 안전
+    if (isGuardedConditional(target)) return false;
+    const segments = stringSegments(target);
+    const tainted = segments ? dynamicPaths(segments).filter((p) => this.tainted(p)) : [];
+    return !(tainted.length > 0 && tainted.every((p) => isGuardedConditional(p)));
+  }
+
   // VS-PATH
   private checkPath(path: AnyPath, callee: Callee, args: AnyPath[]): void {
     const target = args[0];
     if (!target?.node) return;
     if (callee.module === 'fs' && FS_PATH_FUNCTIONS.has(callee.fn)) {
-      if (this.tainted(target)) {
+      if (this.unguardedPath(path, target)) {
         this.add('VS-PATH', path.node, 'HIGH', `사용자 입력으로 만든 경로를 fs.${callee.fn}()에 사용합니다.`);
       }
       return;
@@ -651,7 +1025,7 @@ class FileAnalyzer {
     if (callee.root && RESPONSE_OBJECTS.has(callee.root) && ['sendFile', 'download'].includes(callee.fn)) {
       const options = args.find((a, i) => i > 0 && a.isObjectExpression());
       if (objectProp(options?.node, 'root')) return;
-      if (this.tainted(target)) {
+      if (this.unguardedPath(path, target)) {
         this.add('VS-PATH', path.node, 'HIGH', `사용자 입력으로 만든 경로의 파일을 ${callee.fn}()로 응답합니다.`);
       }
     }
@@ -817,6 +1191,23 @@ class FileAnalyzer {
     if (node.computed) return;
     const key = propName(node.key);
     if (!key) return;
+    if (key === '$where') {
+      this.checkWhere(path.get('value') as AnyPath, node);
+      return;
+    }
+    // swig·nunjucks { autoescape: false }, Handlebars { noEscape: true }
+    if (
+      (key === 'autoescape' && node.value.type === 'BooleanLiteral' && !node.value.value) ||
+      (key === 'noEscape' && isTrue(node.value))
+    ) {
+      this.add(
+        'VS-XSS',
+        node,
+        'MEDIUM',
+        '템플릿 엔진의 자동 이스케이프를 꺼서 템플릿에 넣는 모든 값이 HTML 로 해석됩니다.',
+      );
+      return;
+    }
     if (key.toLowerCase() === 'access-control-allow-origin' && literalValue(node.value) === '*') {
       this.add('VS-CORS', node, 'MEDIUM', 'Access-Control-Allow-Origin 헤더를 * 로 설정합니다.');
       return;
@@ -833,6 +1224,13 @@ class FileAnalyzer {
     if (SENSITIVE_NAME.test(key)) this.secretLiteral(key, path.get('value') as AnyPath);
   }
 
+  /** 변수·속성 이름 (publicKey, config.jwt.publicKey → 'publicKey') */
+  private nameOf(node: t.Node | null | undefined): string {
+    const inner = unwrapNode(node);
+    if (inner?.type === 'Identifier') return inner.name;
+    return propertyName(inner) ?? '';
+  }
+
   // VS-JWT
   private checkJwt(path: AnyPath, callee: Callee, args: AnyPath[]): void {
     const { module, fn } = callee;
@@ -842,6 +1240,32 @@ class FileAnalyzer {
         path.node,
         'MEDIUM',
         'decodeJwt 는 서명을 검증하지 않습니다. 인증에는 jwtVerify 를 사용하세요.',
+      );
+      return;
+    }
+    // express-jwt 6 이상은 algorithms 가 필수다. 없으면 구버전으로 none·알고리즘 혼동 토큰을 통과시킬 수 있다.
+    if (module === 'express-jwt' && ['default', 'expressjwt', 'jwt'].includes(fn)) {
+      const options = unwrapNode(args[0]?.node);
+      const algorithms = objectProp(options, 'algorithms');
+      if (options?.type === 'ObjectExpression' && (!algorithms || arrayHasLiteral(algorithms, 'none'))) {
+        this.add(
+          'VS-JWT',
+          path.node,
+          'HIGH',
+          algorithms
+            ? "express-jwt 가 'none' 알고리즘을 허용합니다."
+            : 'express-jwt 에 algorithms 를 지정하지 않아 none·알고리즘 혼동 공격으로 위조 토큰이 통과될 수 있습니다.',
+        );
+      }
+      return;
+    }
+    // jws.verify(토큰, 키): 알고리즘을 토큰 헤더에 맡기는 구버전 사용법 (jws.verify(토큰, 'RS256', 키) 가 안전)
+    if (module === 'jws' && fn === 'verify' && args.length === 2) {
+      this.add(
+        'VS-JWT',
+        path.node,
+        'MEDIUM',
+        "jws.verify 에 알고리즘을 지정하지 않았습니다. jws.verify(토큰, 'RS256', 키) 처럼 고정하세요.",
       );
       return;
     }
@@ -864,6 +1288,13 @@ class FileAnalyzer {
         this.add('VS-JWT', path.node, 'MEDIUM', 'ignoreExpiration: true 로 만료된 토큰을 허용합니다.');
       } else if (key && (key.type === 'NullLiteral' || literalValue(key) === '')) {
         this.add('VS-JWT', path.node, 'HIGH', '빈 키로 JWT 를 검증합니다.');
+      } else if (!objectProp(options, 'algorithms') && /public|pubkey|cert/i.test(this.nameOf(key))) {
+        this.add(
+          'VS-JWT',
+          path.node,
+          'MEDIUM',
+          '공개 키로 검증하면서 algorithms 를 지정하지 않아 RS256↔HS256 알고리즘 혼동 공격에 노출될 수 있습니다.',
+        );
       }
       return;
     }
@@ -950,7 +1381,7 @@ class FileAnalyzer {
     const code = args[0];
     if (module === 'global' && (fn === 'eval' || fn === 'Function')) {
       const body = fn === 'Function' ? args[args.length - 1] : code;
-      if (body?.node && !isStaticValue(body)) {
+      if (body?.node && !isStaticValue(body) && !isConstantExpression(body)) {
         const tainted = this.tainted(body);
         this.add(
           'VS-EVAL',
@@ -982,8 +1413,67 @@ class FileAnalyzer {
           this.tainted(code) ? 'HIGH' : 'MEDIUM',
           `vm.${fn}() 로 동적 코드를 실행합니다. vm 은 보안 경계가 아닙니다.`,
         );
+      } else if (code?.node && this.sandboxEvaluatesInput(code, args[1])) {
+        this.add(
+          'VS-EVAL',
+          path.node,
+          'HIGH',
+          `vm.${fn}() 샌드박스 안에서 사용자 입력을 eval 계열 함수로 실행합니다. vm 은 보안 경계가 아닙니다.`,
+        );
       }
+      return;
     }
+    // mathjs.eval 은 v6 이전 API 이고, 3.10.1 미만은 수식으로 원격 코드 실행이 가능했다 (최신 evaluate 는 제외).
+    if (module === 'mathjs' && fn === 'eval' && code?.node && !isStaticValue(code)) {
+      const tainted = this.tainted(code);
+      this.add(
+        'VS-EVAL',
+        path.node,
+        tainted ? 'HIGH' : 'MEDIUM',
+        `mathjs.eval 로 ${tainted ? '사용자 입력' : '동적'} 수식을 평가합니다. 구버전 mathjs 는 수식으로 원격 코드 실행이 가능하니 최신 버전의 evaluate 로 바꾸세요.`,
+      );
+      return;
+    }
+    // notevil·safe-eval 처럼 "안전한 eval" 라이브러리도 탈출 사례가 있어 사용자 입력 실행은 위험하다.
+    if (module === 'safe-eval' && code?.node && !isStaticValue(code)) {
+      const tainted = this.tainted(code);
+      this.add(
+        'VS-EVAL',
+        path.node,
+        tainted ? 'HIGH' : 'MEDIUM',
+        `샌드박스 eval 라이브러리로 ${tainted ? '사용자 입력' : '동적 문자열'}을 실행합니다. 샌드박스 탈출이 알려져 있어 eval 과 같은 위험입니다.`,
+      );
+    }
+  }
+
+  /**
+   * vm.runInContext('safeEval(orderLinesData)', sandbox) 처럼 코드는 고정이어도
+   * 샌드박스에 넣은 eval 계열 함수에 사용자 입력을 넘기는지 (코드 문자열을 따로 구문 분석해 확인).
+   */
+  private sandboxEvaluatesInput(code: AnyPath, context: AnyPath | undefined): boolean {
+    const segments = stringSegments(code);
+    const sandbox = contextObject(context);
+    if (!segments || dynamicPaths(segments).length > 0 || !sandbox) return false;
+    const values = new Map<string, AnyPath>();
+    for (const prop of sandbox.get('properties') as AnyPath[]) {
+      const key = prop.isObjectProperty() && !prop.node.computed ? propName(prop.node.key) : null;
+      if (key) values.set(key, prop.get('value') as AnyPath);
+    }
+    let ast: t.File;
+    try {
+      ast = parse(staticText(segments), { sourceType: 'script', errorRecovery: true }) as unknown as t.File;
+    } catch {
+      return false;
+    }
+    let found = false;
+    traverse(ast, {
+      CallExpression: (p) => {
+        const { callee, arguments: callArgs } = p.node;
+        if (found || callee.type !== 'Identifier' || !/eval|function/i.test(callee.name)) return;
+        found = callArgs.some((a) => a.type === 'Identifier' && this.tainted(values.get(a.name)));
+      },
+    });
+    return found;
   }
 
   newExpression(path: AnyPath): void {
@@ -1008,6 +1498,7 @@ class FileAnalyzer {
 
   // VS-SECRET (AST: 민감한 이름 = 리터럴)
   secretLiteral(name: string, valuePath: AnyPath | null | undefined): void {
+    if (!this.namedSecrets) return;
     const node = valuePath?.node as t.Node | undefined;
     const value = literalValue(node);
     if (!node?.loc || value === null || !isLikelySecretValue(value)) return;
@@ -1060,11 +1551,13 @@ function dedupe(findings: Finding[]): Finding[] {
     .sort((a, b) => a.startLine - b.startLine || (a.startCol ?? 0) - (b.startCol ?? 0));
 }
 
-function secretTokenFindings(content: string, language: Language): Finding[] {
+function secretTokenFindings(content: string, language: Language, namedSecrets: boolean): Finding[] {
   const rule = getRule('VS-SECRET');
   const tokens = scanSecretTokens(content).map((m) => ({ ...m, confidence: 'HIGH' as const }));
   const assignments =
-    language === 'text' ? scanSecretAssignmentsText(content).map((m) => ({ ...m, confidence: 'MEDIUM' as const })) : [];
+    language === 'text' && namedSecrets
+      ? scanSecretAssignmentsText(content).map((m) => ({ ...m, confidence: 'MEDIUM' as const }))
+      : [];
   const lines = new Set(tokens.map((m) => m.line));
   return [...tokens, ...assignments.filter((m) => !lines.has(m.line))].map((m) => ({
     ruleCode: 'VS-SECRET' as const,
@@ -1096,17 +1589,24 @@ export function parserOptions(path: string, language: Language, errorRecovery: b
 }
 
 export function analyzeSource(path: string, content: string, language: Language): AnalysisResult {
-  const secretFindings = secretTokenFindings(content, language);
+  // 테스트·번역 파일은 예시 계정·화면 문구가 많아 실제 키 형식(토큰·PEM 등)만 시크릿으로 본다.
+  const namedSecrets = !skipsNamedSecrets(path);
+  const secretFindings = secretTokenFindings(content, language, namedSecrets);
   const secretLines = new Set(secretFindings.map((f) => f.startLine));
-  if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines);
+  if (language === 'html') return analyzeHtml(path, content, secretFindings, secretLines, namedSecrets);
   if (!isAstLanguage(language)) return { findings: dedupe(secretFindings), parseError: null };
 
-  const result = analyzeScript(content, parserOptions(path, language, true), secretLines);
+  const result = analyzeScript(content, parserOptions(path, language, true), secretLines, namedSecrets);
   return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
 }
 
 /** JS 코드 한 덩어리를 AST 로 분석한다 (실패하면 사유만 돌려줌). */
-function analyzeScript(code: string, options: ParserOptions, secretLines: Set<number>): AnalysisResult {
+function analyzeScript(
+  code: string,
+  options: ParserOptions,
+  secretLines: Set<number>,
+  namedSecrets: boolean,
+): AnalysisResult {
   let ast: t.File;
   try {
     ast = parse(code, options) as unknown as t.File;
@@ -1114,7 +1614,7 @@ function analyzeScript(code: string, options: ParserOptions, secretLines: Set<nu
     return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
   try {
-    const analyzer = new FileAnalyzer(collectImports(ast), secretLines);
+    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets);
     traverse(ast, {
       CallExpression: (p) => analyzer.call(p as AnyPath),
       OptionalCallExpression: (p) => analyzer.call(p as AnyPath),
@@ -1301,10 +1801,82 @@ export interface HtmlCodeSegment {
  * HTML 에서 JavaScript 로 분석할 조각: 인라인 <script> 블록, 이벤트 속성 값, javascript: URL 의 코드.
  * <script> 블록은 블록 밖을 공백으로 지워 위치가 그대로이고, 속성은 문자 참조를 푼 뒤 위치를 다시 계산한다.
  */
+/** <%= x %>·{{ x }}·{% … %} 같은 서버 템플릿 태그 (EJS·Handlebars·swig·nunjucks) */
+const TEMPLATE_TAG = /<%[\s\S]*?%>|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/g;
+
+/** <script> 안의 템플릿 태그를 같은 길이의 식별자(____)로 바꿔 JS 로 구문 분석되게 한다 (줄바꿈·위치 유지). */
+const neutralizeTemplateTags = (code: string) => code.replace(TEMPLATE_TAG, (tag) => tag.replace(/[^\r\n]/g, '_'));
+
+/** 템플릿 엔진별 "이스케이프 없이 출력" 문법. 식은 첫 번째로 잡힌 그룹 */
+const RAW_OUTPUTS: Array<{
+  files: RegExp;
+  pattern: RegExp;
+  engine: string;
+  show: (e: string) => string;
+  safe: string;
+}> = [
+  {
+    files: /\.ejs$/i,
+    pattern: /<%-([\s\S]*?)[-_]?%>/g,
+    engine: 'EJS',
+    show: (e) => `<%- ${e} %>`,
+    safe: '<%= %>',
+  },
+  {
+    files: /\.(?:hbs|handlebars)$/i,
+    pattern: /\{\{\{\s*([\s\S]*?)\s*\}\}\}|\{\{&\s*([\s\S]*?)\s*\}\}/g,
+    engine: 'Handlebars',
+    show: (e) => `{{{ ${e} }}}`,
+    safe: '{{ }}',
+  },
+  {
+    files: /\.(?:pug|jade)$/i,
+    pattern: /!\{([^}\n]*)\}|^[ \t]*(?:[\w.#][\w.#:-]*(?:\([^)\n]*\))?)?!=[ \t]*([^\n]+)$/gm,
+    engine: 'Pug',
+    show: (e) => `!{${e}}`,
+    safe: '#{} 또는 =',
+  },
+  {
+    files: /\.(?:html?|njk|nunjucks)$/i,
+    pattern: /\{\{\s*([^{}]*?)\s*\|\s*safe\s*\}\}/g,
+    engine: 'Nunjucks·swig',
+    show: (e) => `{{ ${e} | safe }}`,
+    safe: '| safe 없는 {{ }}',
+  },
+];
+/** <%- include('header') %>·{{{ body }}} 처럼 템플릿 조각·레이아웃 본문을 그대로 넣는 관용 표현 */
+const LAYOUT_OUTPUT = /^(?:include|partial|defineContent|contentFor)\s*\(|^>|^(?:body|content|script|style|yield)$/;
+
+/** 서버 템플릿의 원문 출력(<%- %>·{{{ }}}·!{}·| safe)은 HTML 이스케이프를 건너뛴다. */
+function templateRawOutputs(path: string, html: string): Finding[] {
+  const syntax = RAW_OUTPUTS.find((r) => r.files.test(path));
+  if (!syntax) return [];
+  const lines = lineStarts(html);
+  const rule = getRule('VS-XSS');
+  const findings: Finding[] = [];
+  for (const match of html.matchAll(syntax.pattern)) {
+    const expression = (match[1] ?? match[2] ?? '').trim();
+    if (!expression || LAYOUT_OUTPUT.test(expression) || /^(['"`]).*\1$/s.test(expression)) continue;
+    const start = positionAt(lines, match.index ?? 0);
+    const end = positionAt(lines, (match.index ?? 0) + match[0].length);
+    findings.push({
+      ruleCode: 'VS-XSS',
+      severity: rule.severity,
+      startLine: start.line,
+      endLine: end.line,
+      startCol: start.col,
+      endCol: end.col,
+      confidence: 'MEDIUM',
+      message: `${syntax.engine} ${syntax.show(expression.slice(0, 60))} 는 HTML 이스케이프 없이 출력합니다. 사용자 데이터는 ${syntax.safe} 로 출력하세요.`,
+    });
+  }
+  return findings;
+}
+
 export function htmlCodeSegments(html: string): HtmlCodeSegment[] {
   const htmlLines = lineStarts(html);
   const segments: HtmlCodeSegment[] = extractScriptBlocks(html).map((block) => ({
-    code: blankOutside(html, block.start, block.end),
+    code: neutralizeTemplateTags(blankOutside(html, block.start, block.end)),
     label: null,
     line: positionAt(htmlLines, block.start).line,
     place: (finding) => finding,
@@ -1351,19 +1923,25 @@ export function htmlCodeSegments(html: string): HtmlCodeSegment[] {
  * HTML 은 코드 조각마다 따로 분석한다(한 조각의 구문 오류가 다른 조각 분석을 막지 않게).
  * 탐지 위치(줄·열)는 원본 HTML 기준이다.
  */
-function analyzeHtml(path: string, html: string, secretFindings: Finding[], secretLines: Set<number>): AnalysisResult {
-  const findings = [...secretFindings];
+function analyzeHtml(
+  path: string,
+  html: string,
+  secretFindings: Finding[],
+  secretLines: Set<number>,
+  namedSecrets: boolean,
+): AnalysisResult {
+  const findings = [...secretFindings, ...templateRawOutputs(path, html)];
   const errors: string[] = [];
   const options = parserOptions(path, 'html', true);
   for (const segment of htmlCodeSegments(html)) {
     if (segment.label === null) {
-      const result = analyzeScript(segment.code, options, secretLines);
+      const result = analyzeScript(segment.code, options, secretLines, namedSecrets);
       findings.push(...result.findings);
       if (result.parseError) errors.push(result.parseError);
       continue;
     }
     // 속성 코드의 줄 번호는 원본과 달라 시크릿 중복 확인은 위치를 옮긴 뒤에 한다.
-    const result = analyzeScript(segment.code, options, new Set());
+    const result = analyzeScript(segment.code, options, new Set(), namedSecrets);
     for (const finding of result.findings.map(segment.place)) {
       if (finding.ruleCode === 'VS-SECRET' && secretLines.has(finding.startLine)) continue;
       findings.push(finding);

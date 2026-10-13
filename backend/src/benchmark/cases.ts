@@ -1,7 +1,11 @@
 /**
  * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스
  * + 실제 프로젝트에서 놓쳤던 HTML 인라인 스크립트 XSS 사례 (취약 2 + 안전 2)
- * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4) = 132 케이스.
+ * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4)
+ * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9)
+ * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2)
+ * + DVNA 에서 드러난 유형: EJS 출력·서명 키 고정·mathjs.eval (취약 4 + 안전 3)
+ * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1) = 192 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -144,6 +148,113 @@ router.get('/logs', async (req, res) => {
   const rows = await db.query(\`SELECT * FROM logs ORDER BY created_at DESC LIMIT \${limit}\`);
   res.json(rows);
 });`,
+  ),
+
+  // ── VS-NOSQL ─────────────────────────────────────────────
+  v(
+    'VS-NOSQL',
+    1,
+    'routes/login.js',
+    `
+router.post('/login', async (req, res) => {
+  const user = await User.findOne({ email: req.body.email, password: req.body.password });
+  res.json(user);
+});`,
+  ),
+  v(
+    'VS-NOSQL',
+    2,
+    'routes/users.js',
+    `
+router.post('/users/find', async (req, res) => {
+  const { username } = req.body;
+  res.json(await db.collection('users').findOne({ username }));
+});`,
+  ),
+  v(
+    'VS-NOSQL',
+    3,
+    'routes/reviews.ts',
+    `
+export const update = ({ body }: Request, res: Response) =>
+  reviews.updateMany({ _id: body.id }, { $set: { message: body.message } }).then((r) => res.json(r));`,
+  ),
+  v(
+    'VS-NOSQL',
+    4,
+    'routes/track.ts',
+    `
+export const track = (req: Request, res: Response) =>
+  orders.find({ $where: \`this.orderId === '\${req.params.id}'\` }).then((o) => res.json(o));`,
+  ),
+  v(
+    'VS-NOSQL',
+    5,
+    'data/allocations-dao.js',
+    `
+function getByThreshold(userId, threshold, callback) {
+  allocations.find({ $where: \`this.userId == \${parseInt(userId, 10)} && this.stocks > '\${threshold}'\` }).toArray(callback);
+}`,
+  ),
+  s(
+    'VS-NOSQL',
+    1,
+    'routes/login.js',
+    `
+router.post('/login', async (req, res) => {
+  const user = await User.findOne({ email: String(req.body.email) });
+  res.json(user && (await bcrypt.compare(String(req.body.password), user.hash)));
+});`,
+  ),
+  s(
+    'VS-NOSQL',
+    2,
+    'routes/users.js',
+    `
+router.post('/users/find', async (req, res) => {
+  const { username } = UserQuery.parse(req.body);
+  res.json(await db.collection('users').findOne({ username }));
+});`,
+  ),
+  s(
+    'VS-NOSQL',
+    3,
+    'routes/basket.ts',
+    `
+export const find = (req: Request, res: Response) =>
+  BasketModel.findOne({ where: { id: req.body.id, UserId: req.body.userId } }).then((b) => res.json(b));`,
+  ),
+  s(
+    'VS-NOSQL',
+    4,
+    'routes/orders.ts',
+    `
+export const deliver = (req: Request, res: Response) =>
+  orders.update({ _id: req.params.id }, { $set: { delivered: true } }).then(() => res.end());`,
+  ),
+  s(
+    'VS-NOSQL',
+    5,
+    'data/allocations-dao.js',
+    `
+function getByThreshold(userId, threshold, callback) {
+  const parsed = parseInt(threshold, 10);
+  allocations.find({ $where: \`this.userId == \${parseInt(userId, 10)} && this.stocks > \${parsed}\` }).toArray(callback);
+}`,
+  ),
+
+  s(
+    'VS-NOSQL',
+    6,
+    'routes/updateProductReviews.ts',
+    `
+export const updateProductReviews = () => (req: Request, res: Response) => {
+  if (typeof req.body.id !== 'string') {
+    res.status(400).send();
+    return;
+  }
+  db.reviewsCollection.update({ _id: req.body.id }, { $set: { message: req.body.message } }).then((r) => res.json(r));
+};`,
   ),
 
   // ── VS-CMDI ──────────────────────────────────────────────
@@ -481,6 +592,129 @@ export function renderRow(btn, link, params) {
   link.setAttribute("href", "/posts/" + encodeURIComponent(params.get("id")));
 }`,
   ),
+  // 외부 검증(Juice Shop·NodeGoat)에서 놓쳤던 유형: Angular 정화 해제, 템플릿 자동 이스케이프 끄기
+  v(
+    'VS-XSS',
+    12,
+    'src/app/search/search.component.ts',
+    `
+export class SearchComponent {
+  constructor(private route: ActivatedRoute, private sanitizer: DomSanitizer) {}
+  ngOnInit() {
+    const q = this.route.snapshot.queryParams.q;
+    this.searchValue = this.sanitizer.bypassSecurityTrustHtml(q);
+  }
+}`,
+  ),
+  v(
+    'VS-XSS',
+    13,
+    'server.js',
+    `
+const swig = require('swig');
+app.engine('.html', consolidate.swig);
+swig.setDefaults({ autoescape: false });`,
+  ),
+  s(
+    'VS-XSS',
+    12,
+    'src/app/video/video.component.ts',
+    `
+export class VideoComponent {
+  constructor(private sanitizer: DomSanitizer) {}
+  embed = this.sanitizer.bypassSecurityTrustResourceUrl('https://www.youtube-nocookie.com/embed/abc123');
+  clean(html: string) {
+    return this.sanitizer.sanitize(SecurityContext.HTML, html);
+  }
+}`,
+  ),
+  s(
+    'VS-XSS',
+    13,
+    'server.js',
+    `
+const nunjucks = require('nunjucks');
+nunjucks.configure('views', { autoescape: true, express: app });`,
+  ),
+
+  // EJS 템플릿: <%- %> 는 이스케이프 없이 출력, <script> 안의 템플릿 태그는 지우고 분석
+  v(
+    'VS-XSS',
+    14,
+    'views/app/products.ejs',
+    `
+<%- include('../common/head') %>
+<p>검색어: <%- output.searchTerm %></p>`,
+  ),
+  v(
+    'VS-XSS',
+    15,
+    'views/app/adminusers.ejs',
+    `
+<table id="users"></table>
+<script>
+  var api = '<%= baseUrl %>/app/admin/usersapi';
+  function render(users) {
+    for (var i = 0; i < users.length; i++) {
+      var row = document.getElementById("users").insertRow(i);
+      row.insertCell(0).innerHTML = users[i].name;
+    }
+  }
+</script>`,
+  ),
+  // 다른 템플릿 엔진의 원문 출력: Handlebars {{{ }}}, Pug !{}·!=, Nunjucks·swig | safe
+  v(
+    'VS-XSS',
+    16,
+    'views/profile.hbs',
+    `
+<h1>{{user.name}}</h1>
+<div class="bio">{{{user.bio}}}</div>`,
+  ),
+  v(
+    'VS-XSS',
+    17,
+    'views/post.pug',
+    `
+article
+  h1= post.title
+  div.content!= post.html
+  p 작성자: !{post.author}`,
+  ),
+  v(
+    'VS-XSS',
+    18,
+    'views/comment.njk',
+    `
+<ul>{% for c in comments %}<li>{{ c.text | safe }}</li>{% endfor %}</ul>`,
+  ),
+  s(
+    'VS-XSS',
+    15,
+    'views/layouts/main.hbs',
+    `
+<html><body>{{> header}}{{{body}}}<footer>{{year}}</footer></body></html>`,
+  ),
+  s(
+    'VS-XSS',
+    16,
+    'views/post.pug',
+    `
+article
+  h1= post.title
+  p 작성자: #{post.author}
+  - if (post.likes != 0)
+    span= post.likes`,
+  ),
+  s(
+    'VS-XSS',
+    14,
+    'views/app/products.ejs',
+    `
+<%- include('../common/head') %>
+<p>검색어: <%= output.searchTerm %></p>
+<main><%- body %></main>`,
+  ),
 
   // ── VS-SECRET ────────────────────────────────────────────
   v(
@@ -568,6 +802,51 @@ function validate(password) {
   if (password.length < 8) throw new Error('Password must be at least 8 characters');
   return true;
 }`,
+  ),
+
+  // 테스트·번역 파일: 예시 계정·화면 문구는 제외하되, 실제 키 형식은 계속 탐지
+  v(
+    'VS-SECRET',
+    6,
+    'test/api/github.spec.ts',
+    `
+const client = new Octokit({ auth: '${FAKE_GITHUB_TOKEN}' });`,
+  ),
+  s(
+    'VS-SECRET',
+    6,
+    'test/api/login.spec.ts',
+    `
+it('관리자로 로그인한다', async () => {
+  await login({ email: 'admin@juice-sh.op', password: 'admin123!Fixture' });
+});`,
+  ),
+  s(
+    'VS-SECRET',
+    7,
+    'src/assets/i18n/th_TH.json',
+    `{
+  "MANDATORY_PASSWORD": "กรุณาระบุรหัสผ่าน",
+  "LABEL_TWO_FACTOR_AUTH_TOKEN": "2FA-token"
+}`,
+  ),
+
+  // 서명 키 자리의 고정 문자열: 시크릿처럼 안 보이는 예제 값('keyboard cat')도 위조에 쓰인다
+  v(
+    'VS-SECRET',
+    7,
+    'server.js',
+    `
+const session = require('express-session');
+app.use(session({ secret: 'keyboard cat', resave: true, saveUninitialized: true }));`,
+  ),
+  s(
+    'VS-SECRET',
+    8,
+    'server.js',
+    `
+const session = require('express-session');
+app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false }));`,
   ),
 
   // ── VS-PATH ──────────────────────────────────────────────
@@ -676,6 +955,71 @@ app.post('/notes', (req, res) => {
   fs.writeFileSync('./data/notes.txt', req.body.content);
   res.sendStatus(201);
 });`,
+  ),
+
+  // if 문 검증: 정규화한 경로의 startsWith·'/' 포함 차단은 안전, 원본 입력의 startsWith·반대 분기는 취약
+  v(
+    'VS-PATH',
+    6,
+    'routes/public.js',
+    `
+router.get('/public', (req, res) => {
+  if (req.query.file.startsWith('public/')) {
+    fs.readFile(req.query.file, 'utf8', (err, data) => res.send(data));
+  }
+});`,
+  ),
+  v(
+    'VS-PATH',
+    7,
+    'routes/files.js',
+    `
+router.get('/files/:name', (req, res) => {
+  const name = req.params.name;
+  if (name.includes('..')) {
+    return res.sendFile(path.join(__dirname, 'files', name));
+  }
+  res.status(404).end();
+});`,
+  ),
+  s(
+    'VS-PATH',
+    6,
+    'routes/keyServer.ts',
+    `
+export const serveKeyFiles = () => ({ params }: Request, res: Response, next: NextFunction) => {
+  const file = params.file;
+  if (!file.includes('/')) {
+    res.sendFile(path.resolve('encryptionkeys/', file));
+  } else {
+    next(new Error('File names cannot contain forward slashes!'));
+  }
+};`,
+  ),
+  s(
+    'VS-PATH',
+    7,
+    'server.ts',
+    `
+app.use('/infrastructure', (req, res, next) => {
+  const filePath = path.resolve('infrastructure', path.normalize(req.path));
+  if (!filePath.startsWith(path.resolve('infrastructure')) || filePath.endsWith('README.md')) {
+    return res.status(403).end();
+  }
+  fs.readFile(filePath, 'utf8', (err, data) => (err ? next() : res.send(data)));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    8,
+    'routes/profileImage.ts',
+    `
+export const upload = (req: Request, res: Response) => {
+  const url = req.body.imageUrl;
+  const ext = ['jpg', 'jpeg', 'png'].includes(url.split('.').pop()) ? url.split('.').pop() : 'jpg';
+  fs.createWriteStream(\`uploads/\${req.user.id}.\${ext}\`);
+  res.end();
+};`,
   ),
 
   // ── VS-SSRF ──────────────────────────────────────────────
@@ -1156,6 +1500,56 @@ const jwt = require('jsonwebtoken');
 const verify = (token) => jwt.verify(token, publicKey, { algorithms: ['RS256'], audience: 'api' });`,
   ),
 
+  // 알고리즘을 고정하지 않은 검증 (구버전 express-jwt·jws, 공개 키 + 알고리즘 미지정)
+  v(
+    'VS-JWT',
+    6,
+    'lib/insecurity.ts',
+    `
+import expressJwt from 'express-jwt';
+export const isAuthorized = () => expressJwt(({ secret: publicKey }) as any);`,
+  ),
+  v(
+    'VS-JWT',
+    7,
+    'lib/insecurity.ts',
+    `
+import jws from 'jws';
+export const verify = (token: string) => (jws.verify as (t: string, k: string) => boolean)(token, publicKey);`,
+  ),
+  v(
+    'VS-JWT',
+    8,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token, cb) => jwt.verify(token, config.publicKey, cb);`,
+  ),
+  s(
+    'VS-JWT',
+    6,
+    'lib/auth.ts',
+    `
+import { expressjwt } from 'express-jwt';
+export const isAuthorized = () => expressjwt({ secret: publicKey, algorithms: ['RS256'] });`,
+  ),
+  s(
+    'VS-JWT',
+    7,
+    'lib/auth.ts',
+    `
+import jws from 'jws';
+export const verify = (token: string) => jws.verify(token, 'RS256', publicKey);`,
+  ),
+  s(
+    'VS-JWT',
+    8,
+    'middleware/auth.js',
+    `
+const jwt = require('jsonwebtoken');
+const verify = (token) => jwt.verify(token, process.env.JWT_SECRET);`,
+  ),
+
   // ── VS-REDIRECT ──────────────────────────────────────────
   v(
     'VS-REDIRECT',
@@ -1260,6 +1654,47 @@ export function middleware(request) {
 }`,
   ),
 
+  // 요청 객체를 구조 분해한 입력
+  v(
+    'VS-REDIRECT',
+    6,
+    'routes/redirect.ts',
+    `
+export function performRedirect() {
+  return ({ query }: Request, res: Response) => {
+    res.redirect(query.to as string);
+  };
+}`,
+  ),
+  v(
+    'VS-REDIRECT',
+    7,
+    'routes/next.js',
+    `
+router.get('/continue', (req, res) => {
+  const { query } = req;
+  res.redirect(query.next);
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    6,
+    'routes/search.ts',
+    `
+export const search = ({ query }: Request, res: Response) => {
+  res.redirect('/search?q=' + encodeURIComponent(String(query.q)));
+};`,
+  ),
+  s(
+    'VS-REDIRECT',
+    7,
+    'public/nav.js',
+    `
+export function openPage({ path }, base) {
+  window.location.href = base + path;
+}`,
+  ),
+
   // ── VS-EVAL ──────────────────────────────────────────────
   v(
     'VS-EVAL',
@@ -1352,6 +1787,188 @@ app.get('/double', (req, res) => {
     `
 function poll(task) {
   setInterval(task, 5000);
+}`,
+  ),
+  // 샌드박스 eval: 코드는 고정이어도 샌드박스의 eval 함수에 입력을 넘기면 실행된다
+  v(
+    'VS-EVAL',
+    6,
+    'routes/b2bOrder.ts',
+    `
+import vm from 'node:vm';
+import { eval as safeEval } from 'notevil';
+export const b2bOrder = () => ({ body }: Request, res: Response) => {
+  const orderLinesData = body.orderLinesData || '';
+  const sandbox = { safeEval, orderLinesData };
+  vm.createContext(sandbox);
+  vm.runInContext('safeEval(orderLinesData)', sandbox, { timeout: 2000 });
+  res.json({ ok: true });
+};`,
+  ),
+  v(
+    'VS-EVAL',
+    7,
+    'routes/calc.js',
+    `
+const safeEval = require('safe-eval');
+router.post('/calc', (req, res) => res.json({ result: safeEval(req.body.expression) }));`,
+  ),
+  s(
+    'VS-EVAL',
+    6,
+    'routes/report.js',
+    `
+const vm = require('vm');
+router.post('/report', (req, res) => {
+  const context = { items: req.body.items, total: 0 };
+  vm.runInNewContext('for (const i of items) total += i.price', context);
+  res.json({ total: context.total });
+});`,
+  ),
+  s(
+    'VS-EVAL',
+    7,
+    'lib/rules.js',
+    `
+const safeEval = require('safe-eval');
+const DEFAULT_LIMIT = safeEval('60 * 60 * 24');`,
+  ),
+  // 숫자·고정 연산자로만 만든 식은 외부 입력이 없다 (캡차 문제 생성)
+  s(
+    'VS-EVAL',
+    9,
+    'routes/captcha.ts',
+    `
+export const captcha = () => (req: Request, res: Response) => {
+  const operators = ['*', '+', '-'];
+  const first = Math.floor(Math.random() * 10 + 1);
+  const second = Math.floor(Math.random() * 10 + 1);
+  const operator = operators[Math.floor(Math.random() * 3)];
+  const expression = first.toString() + operator + second.toString();
+  res.json({ question: expression, answer: eval(expression).toString() });
+};`,
+  ),
+  // mathjs.eval: v6 이전 API (구버전 수식 RCE). 최신 evaluate 는 안전 사례 S3 참고
+  v(
+    'VS-EVAL',
+    8,
+    'core/appHandler.js',
+    `
+var mathjs = require('mathjs');
+module.exports.calc = function (req, res) {
+  res.render('app/calc', { output: mathjs.eval(req.body.eqn) });
+};`,
+  ),
+  s(
+    'VS-EVAL',
+    8,
+    'lib/units.js',
+    `
+const math = require('mathjs');
+const SECONDS_PER_DAY = math.eval('60 * 60 * 24');`,
+  ),
+
+  // ── VS-XXE ───────────────────────────────────────────────
+  v(
+    'VS-XXE',
+    1,
+    'core/appHandler.js',
+    `
+var libxmljs = require('libxmljs');
+module.exports.bulkProducts = function (req, res) {
+  var products = libxmljs.parseXmlString(req.files.products.data.toString('utf8'), { noent: true, noblanks: true });
+  res.json(products.root().childNodes().length);
+};`,
+  ),
+  v(
+    'VS-XXE',
+    2,
+    'routes/import.ts',
+    `
+import libxmljs from 'libxmljs2';
+export const importXml = (req: Request, res: Response) => {
+  const doc = libxmljs.parseXml(req.body, { noent: true, nonet: true });
+  res.json({ name: doc.get('//name')?.text() });
+};`,
+  ),
+  v(
+    'VS-XXE',
+    3,
+    'lib/feed.js',
+    `
+const { parseXmlString } = require('libxmljs');
+function readFeed(xml) {
+  return parseXmlString(xml, { dtdload: true });
+}`,
+  ),
+  v(
+    'VS-XXE',
+    4,
+    'lib/invoice.js',
+    `
+const libxmljs = require('libxmljs');
+const OPTIONS = { noblanks: true };
+function parseInvoice(xml) {
+  return libxmljs.parseXmlString(xml, { ...OPTIONS, noent: true });
+}`,
+  ),
+  v(
+    'VS-XXE',
+    5,
+    'routes/upload.js',
+    `
+const libxml = require('libxmljs2');
+router.post('/upload', async (req, res) => {
+  const doc = await libxml.parseXmlAsync(req.body.xml, { dtdload: true, noent: true });
+  res.json(doc.toString());
+});`,
+  ),
+  s(
+    'VS-XXE',
+    1,
+    'core/appHandler.js',
+    `
+var libxmljs = require('libxmljs');
+module.exports.bulkProducts = function (req, res) {
+  var products = libxmljs.parseXmlString(req.files.products.data.toString('utf8'), { noblanks: true });
+  res.json(products.root().childNodes().length);
+};`,
+  ),
+  s(
+    'VS-XXE',
+    2,
+    'routes/import.ts',
+    `
+import libxmljs from 'libxmljs2';
+export const importXml = (req: Request, res: Response) => {
+  const doc = libxmljs.parseXml(req.body, { noent: false, nonet: true });
+  res.json({ name: doc.get('//name')?.text() });
+};`,
+  ),
+  s(
+    'VS-XXE',
+    3,
+    'routes/import.js',
+    `
+const xml2js = require('xml2js');
+router.post('/import', (req, res) => xml2js.parseString(req.body, (err, result) => res.json(result)));`,
+  ),
+  s(
+    'VS-XXE',
+    4,
+    'routes/feed.ts',
+    `
+import { XMLParser } from 'fast-xml-parser';
+export const feed = (req: Request, res: Response) => res.json(new XMLParser().parse(req.body));`,
+  ),
+  s(
+    'VS-XXE',
+    5,
+    'public/preview.js',
+    `
+function preview(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+  return doc.documentElement.nodeName;
 }`,
   ),
 ];
