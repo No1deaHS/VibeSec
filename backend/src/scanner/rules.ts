@@ -1,5 +1,5 @@
 /**
- * 탐지 규칙 카탈로그 (12종, OWASP Top 10 2021 매핑).
+ * 탐지 규칙 카탈로그 (13종, OWASP Top 10 2021 매핑).
  * 규칙은 런타임에 바뀌지 않으므로 DB 테이블 대신 코드 상수로 관리한다.
  */
 import type { Language } from './languages.js';
@@ -10,6 +10,7 @@ export const SEVERITY_RANK: Record<Severity, number> = { CRITICAL: 0, HIGH: 1, M
 
 export type RuleCode =
   | 'VS-SQLI'
+  | 'VS-NOSQL'
   | 'VS-CMDI'
   | 'VS-XSS'
   | 'VS-SECRET'
@@ -78,6 +79,37 @@ const rows = await db.query('SELECT * FROM users WHERE id = $1', [req.query.id])
 - 값은 항상 바인딩 파라미터(\`$1\`, \`?\`)로 전달한다.
 - ORM의 \`$queryRawUnsafe\`, \`whereRaw\` 대신 태그드 템플릿(\`$queryRaw\`)·쿼리 빌더를 쓴다.
 - 정렬 컬럼처럼 바인딩이 불가능한 부분은 허용 목록(allowlist)으로 검증한다.`,
+  },
+  {
+    code: 'VS-NOSQL',
+    name: 'NoSQL Injection',
+    owasp: 'A03',
+    cwe: 'CWE-943',
+    severity: 'HIGH',
+    languages: JS_TS,
+    description:
+      'MongoDB 조건에 요청 값을 그대로 넣거나 $where 에 문자열을 결합하면 연산자 주입·서버 측 JavaScript 실행으로 데이터를 우회 조회·변조할 수 있습니다.',
+    guideMd: `## 위험 시나리오
+JSON 본문 \`{"email": {"$ne": null}, "password": {"$ne": null}}\` 로 비밀번호 없이 로그인하거나,
+\`$where\` 에 \`' || sleep(5000) || '\` 를 넣어 DB 서버에서 임의 JavaScript 를 실행합니다.
+
+## 취약한 코드
+\`\`\`js
+const user = await User.findOne({ email: req.body.email, password: req.body.password });
+orders.find({ $where: \`this.orderId === '\${req.params.id}'\` });
+\`\`\`
+
+## 안전한 코드
+\`\`\`js
+const { email } = LoginSchema.parse(req.body); // zod 로 문자열만 허용
+const user = await User.findOne({ email: String(email) });
+orders.find({ orderId: String(req.params.id) });
+\`\`\`
+
+## 체크리스트
+- 조건 값은 스키마 검증(zod 등)이나 \`String()\`·\`Number()\` 로 원시 값만 허용한다.
+- \`$where\`·\`mapReduce\` 처럼 서버에서 JavaScript 를 실행하는 연산자는 쓰지 않는다.
+- Mongoose 는 \`sanitizeFilter\` 옵션이나 express-mongo-sanitize 로 \`$\` 로 시작하는 키를 제거한다.`,
   },
   {
     code: 'VS-CMDI',

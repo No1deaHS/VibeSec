@@ -1,6 +1,6 @@
 /**
  * 파일 단위 보안 분석기.
- * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 12종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
+ * JS/TS·HTML(<script>·이벤트 속성·javascript: URL)은 Babel AST + 오염 추적으로 13종 규칙을 검사하고, 시크릿은 모든 파일에서 패턴 매칭으로 병행 탐지한다.
  */
 import { type ParserOptions, parse } from '@babel/parser';
 import traverse from '@babel/traverse';
@@ -24,6 +24,7 @@ import {
   leadingStatic,
   memberChain,
   propertyName,
+  requestChain,
   rootName,
   staticText,
   stringSegments,
@@ -66,6 +67,7 @@ type ModuleKey =
   | 'md5'
   | 'sha1'
   | 'vm'
+  | 'safe-eval'
   | 'v8'
   | 'http'
   | 'axios'
@@ -102,6 +104,10 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   sha1: 'sha1',
   vm: 'vm',
   'node:vm': 'vm',
+  // "안전한 eval" 라이브러리: 샌드박스 탈출이 반복 보고되어 사용자 입력 실행은 eval 과 같게 본다.
+  notevil: 'safe-eval',
+  'safe-eval': 'safe-eval',
+  'static-eval': 'safe-eval',
   v8: 'v8',
   'node:v8': 'v8',
   http: 'http',
@@ -295,6 +301,24 @@ const SQL_METHODS = new Set([
   'orderByRaw',
   'joinRaw',
 ]);
+/** MongoDB 드라이버·Mongoose 의 조건(filter)을 첫 인자로 받는 메서드 */
+const MONGO_METHODS = new Set([
+  'find',
+  'findOne',
+  'findOneAndUpdate',
+  'findOneAndDelete',
+  'findOneAndReplace',
+  'update',
+  'updateOne',
+  'updateMany',
+  'deleteOne',
+  'deleteMany',
+  'remove',
+  'replaceOne',
+  'countDocuments',
+  'count',
+  'exists',
+]);
 /** SQL 키워드가 보일 때만 검사하는 범용 메서드 (sqlite: db.all/get/run/exec) */
 const SQL_KEYWORD_METHODS = new Set(['all', 'get', 'run', 'exec', 'prepare']);
 const SQL_PATTERN =
@@ -393,6 +417,161 @@ function arrayHasLiteral(node: t.Node | null, value: string): boolean {
   );
 }
 
+/** vm 샌드박스로 넘긴 객체: { … } · vm.createContext({ … }) · 그런 객체를 담은 변수 */
+function contextObject(path: AnyPath | undefined, depth = 0): AnyPath | null {
+  if (!path?.node || depth > 3) return null;
+  if (path.isObjectExpression()) return path;
+  if (path.isCallExpression()) return contextObject((path.get('arguments') as AnyPath[])[0], depth + 1);
+  if (path.isIdentifier()) {
+    const decl = path.scope.getBinding(path.node.name)?.path as AnyPath | undefined;
+    if (decl?.isVariableDeclarator()) return contextObject(decl.get('init') as AnyPath, depth + 1);
+  }
+  return null;
+}
+
+// ── 경로 검증 인식 (VS-PATH) ─────────────────────────────
+
+type Polarity = 'safe-if-true' | 'safe-if-false';
+const flip = (p: Polarity | null): Polarity | null =>
+  p === 'safe-if-true' ? 'safe-if-false' : p === 'safe-if-false' ? 'safe-if-true' : null;
+const TRAVERSAL_MARKERS = new Set(['..', '../', '..\\', '/', '\\']);
+const PATH_NORMALIZERS = new Set(['resolve', 'normalize', 'join', 'realpath', 'realpathSync']);
+
+/** a && b → [a, b] */
+const splitLogical = (node: t.Node, operator: '&&' | '||'): t.Node[] =>
+  node.type === 'LogicalExpression' && node.operator === operator
+    ? [...splitLogical(node.left, operator), ...splitLogical(node.right, operator)]
+    : [node];
+
+function exits(node: t.Statement): boolean {
+  if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') return true;
+  if (node.type !== 'BlockStatement') return false;
+  const last = node.body[node.body.length - 1];
+  return !!last && exits(last);
+}
+
+/** 경로 식이 참조하는 변수 이름 (변수 초기값이 참조하는 이름까지 한 단계) */
+function referencedNames(target: AnyPath): Set<string> {
+  const names = new Set<string>();
+  const collect = (p: AnyPath) => {
+    if (p.isIdentifier()) names.add(p.node.name);
+    p.traverse({
+      Identifier(inner: AnyPath) {
+        if (inner.isReferencedIdentifier()) names.add(inner.node.name);
+      },
+    });
+  };
+  collect(target);
+  for (const name of [...names]) {
+    const decl = target.scope.getBinding(name)?.path as AnyPath | undefined;
+    const init = decl?.isVariableDeclarator() ? (decl.get('init') as AnyPath) : null;
+    if (init?.node) collect(init);
+  }
+  return names;
+}
+
+/** path.resolve·normalize 로 정규화한 경로 변수인지 (원본 입력의 startsWith 검사는 ../ 로 우회된다) */
+function isNormalizedPath(node: t.Node, scope: AnyPath['scope']): boolean {
+  if (node.type !== 'Identifier') return false;
+  const decl = scope.getBinding(node.name)?.path as AnyPath | undefined;
+  const init = decl?.isVariableDeclarator() ? (decl.node as t.VariableDeclarator).init : null;
+  if (init?.type !== 'CallExpression') return false;
+  const chain = memberChain(init.callee) ?? (init.callee.type === 'Identifier' ? [init.callee.name] : null);
+  return PATH_NORMALIZERS.has(chain?.[chain.length - 1] ?? '');
+}
+
+/**
+ * 경로 검증 조건의 방향. 참일 때 안전: 정규화 경로의 startsWith(기준 폴더), 허용 목록 includes/has, isSafe…(x).
+ * 거짓일 때 안전: x.includes('..' | '/'), /\.\./.test(x).
+ */
+function pathGuardPolarity(node: t.Node, names: Set<string>, scope: AnyPath['scope']): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!')
+    return flip(pathGuardPolarity(node.argument, names, scope));
+  if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
+  const isSubject = (n: t.Node | null | undefined) => n?.type === 'Identifier' && names.has(n.name);
+  const args = node.arguments as t.Node[];
+  const callee = node.callee;
+  if (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') {
+    const method = propertyName(callee);
+    const object = callee.object;
+    if (method === 'startsWith' && isSubject(object) && isNormalizedPath(object, scope)) return 'safe-if-true';
+    if (method === 'includes' && isSubject(object) && TRAVERSAL_MARKERS.has(literalValue(args[0]) ?? '')) {
+      return 'safe-if-false';
+    }
+    if ((method === 'includes' || method === 'has') && args.some(isSubject)) return 'safe-if-true';
+    if (
+      method === 'test' &&
+      object.type === 'RegExpLiteral' &&
+      object.pattern.includes('\\.\\.') &&
+      args.some(isSubject)
+    ) {
+      return 'safe-if-false';
+    }
+  }
+  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
+  if (name && /^(?:is|validate|check)[A-Z]/.test(name) && args.some(isSubject)) return 'safe-if-true';
+  return null;
+}
+
+/** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
+function isPathGuarded(sink: AnyPath, target: AnyPath): boolean {
+  const names = referencedNames(target);
+  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope));
+}
+
+/** typeof x === 'string' 처럼 값이 원시 타입임을 확인하는 조건의 방향 (NoSQL 연산자 객체 차단) */
+function typeGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(typeGuardPolarity(node.argument, keys));
+  const keyOf = (n: t.Node) => (n.type === 'Identifier' ? n.name : (memberChain(n)?.join('.') ?? ''));
+  if (node.type === 'BinaryExpression' && ['===', '==', '!==', '!='].includes(node.operator)) {
+    const [typeOf, literal] = node.left.type === 'UnaryExpression' ? [node.left, node.right] : [node.right, node.left];
+    if (typeOf.type !== 'UnaryExpression' || typeOf.operator !== 'typeof' || !keys.has(keyOf(typeOf.argument)))
+      return null;
+    if (!['string', 'number', 'boolean'].includes(literalValue(literal) ?? '')) return null;
+    return node.operator.startsWith('!') ? 'safe-if-false' : 'safe-if-true';
+  }
+  // ObjectId.isValid(x), mongoose.isValidObjectId(x), validator.isMongoId(x)
+  if (node.type === 'CallExpression') {
+    const name = node.callee.type === 'Identifier' ? node.callee.name : propertyName(node.callee);
+    if (name && /^is[A-Z]/.test(name) && node.arguments.some((a) => keys.has(keyOf(a)))) return 'safe-if-true';
+  }
+  return null;
+}
+
+/**
+ * 사용 지점이 같은 함수 안의 if 문 검증으로 보호되는지.
+ * - if (검증) { 사용 } / if (위험) { … } else { 사용 }
+ * - if (위험) return; … 사용
+ */
+function isGuarded(sink: AnyPath, polarity: (n: t.Node) => Polarity | null): boolean {
+  let current: AnyPath = sink;
+  while (current.parentPath && !current.isFunction()) {
+    const parent = current.parentPath as AnyPath;
+    if (parent.isIfStatement()) {
+      const test = (parent.node as t.IfStatement).test;
+      if (current.key === 'consequent' && splitLogical(test, '&&').some((c) => polarity(c) === 'safe-if-true')) {
+        return true;
+      }
+      if (current.key === 'alternate' && splitLogical(test, '||').some((c) => polarity(c) === 'safe-if-false')) {
+        return true;
+      }
+    }
+    if (parent.isBlockStatement() || parent.isProgram()) {
+      const body = (parent.node as t.BlockStatement).body;
+      const before = body.slice(0, Math.max(body.indexOf(current.node as t.Statement), 0));
+      const earlyExit = before.some(
+        (stmt) =>
+          stmt.type === 'IfStatement' &&
+          exits(stmt.consequent) &&
+          splitLogical(stmt.test, '||').some((c) => polarity(c) === 'safe-if-false'),
+      );
+      if (earlyExit) return true;
+    }
+    current = parent;
+  }
+  return false;
+}
+
 // ── 분석기 ────────────────────────────────────────────────
 
 class FileAnalyzer {
@@ -442,6 +621,7 @@ class FileAnalyzer {
     const callee = resolveCallee(path, this.imports);
     const args = path.get('arguments') as AnyPath[];
     this.checkSql(path, callee, args);
+    this.checkNoSql(path, callee, args);
     this.checkCommand(path, callee, args);
     this.checkXssCall(path, callee, args);
     this.checkPath(path, callee, args);
@@ -484,6 +664,56 @@ class FileAnalyzer {
     if (!keywordOnly && this.tainted(arg)) {
       this.add('VS-SQLI', path.node, 'HIGH', `사용자 입력이 SQL 문으로 ${callee.fn}()에 그대로 전달됩니다.`);
     }
+  }
+
+  // VS-NOSQL (연산자 주입): coll.findOne({ email: req.body.email }) 에 {"$ne": null} 이 들어오면 조건이 무력화된다.
+  private checkNoSql(path: AnyPath, callee: Callee, args: AnyPath[]): void {
+    if (!MONGO_METHODS.has(callee.fn) || callee.module !== null) return;
+    const calleeNode = unwrapNode((path.node as t.CallExpression).callee);
+    if (calleeNode?.type !== 'MemberExpression' && calleeNode?.type !== 'OptionalMemberExpression') return;
+    // 조건+변경 두 인자를 받는 MongoDB update 와 달리 user.update({ … }) 는 ORM 인스턴스의 값 변경이다.
+    if (/update|replace/i.test(callee.fn) && args.length < 2) return;
+    const filter = args[0];
+    if (!filter?.isObjectExpression()) return;
+    // Sequelize·Prisma·TypeORM 은 { where: … } 로 조건을 받고 "$ne" 같은 연산자 문자열을 해석하지 않는다.
+    if (args.some((a) => a.isObjectExpression() && objectProp(a.node, 'where'))) return;
+    for (const prop of filter.get('properties') as AnyPath[]) {
+      if (!prop.isObjectProperty() || prop.node.computed) continue;
+      const value = prop.get('value') as AnyPath;
+      const chain = requestChain(value);
+      // body(JSON)·query(qs) 는 객체가 들어올 수 있다. params·headers 는 항상 문자열이다.
+      const part = chain && (chain[1] === 'request' || chain[1] === 'req' ? chain[2] : chain[1]);
+      if (!chain || (part !== 'body' && part !== 'query')) continue;
+      // if (typeof req.body.id !== 'string') return; 처럼 원시 타입을 확인했으면 안전
+      const keys = new Set([
+        chain.join('.'),
+        value.isIdentifier() ? value.node.name : (memberChain(value.node)?.join('.') ?? ''),
+      ]);
+      if (!isGuarded(path, (n) => typeGuardPolarity(n, keys))) {
+        this.add(
+          'VS-NOSQL',
+          path.node,
+          'HIGH',
+          `요청 값(${chain.join('.')})을 가공 없이 조건에 넣어 {"$ne": null} 같은 연산자 주입이 가능합니다.`,
+        );
+        return;
+      }
+    }
+  }
+
+  // VS-NOSQL ($where): MongoDB 서버에서 JavaScript 로 실행되는 조건
+  private checkWhere(value: AnyPath, node: t.Node): void {
+    if (!value.node || value.isFunction() || isStaticValue(value)) return;
+    const segments = stringSegments(value);
+    const dynamic = segments ? dynamicPaths(segments).filter((p) => !isStaticValue(p) && !isNumericSafe(p)) : [value];
+    if (dynamic.length === 0) return;
+    const tainted = dynamic.some((p) => this.tainted(p));
+    this.add(
+      'VS-NOSQL',
+      node,
+      tainted ? 'HIGH' : 'MEDIUM',
+      `$where 에 ${tainted ? '사용자 입력' : '동적 값'}을 결합해 MongoDB 서버에서 JavaScript 로 실행됩니다. 일반 조건 연산자를 쓰세요.`,
+    );
   }
 
   // VS-CMDI
@@ -675,12 +905,22 @@ class FileAnalyzer {
     );
   }
 
+  /** 사용자 입력이 섞인 경로이고, 허용 목록 조건식이나 감싼 if 문의 경로 검증으로 보호되지 않았는지 */
+  private unguardedPath(sink: AnyPath, target: AnyPath): boolean {
+    if (!this.tainted(target) || isPathGuarded(sink, target)) return false;
+    // `${id}.${ext}` 에서 입력 부분(ext)이 모두 `list.includes(v) ? v : 'jpg'` 처럼 검증된 값이면 안전
+    if (isGuardedConditional(target)) return false;
+    const segments = stringSegments(target);
+    const tainted = segments ? dynamicPaths(segments).filter((p) => this.tainted(p)) : [];
+    return !(tainted.length > 0 && tainted.every((p) => isGuardedConditional(p)));
+  }
+
   // VS-PATH
   private checkPath(path: AnyPath, callee: Callee, args: AnyPath[]): void {
     const target = args[0];
     if (!target?.node) return;
     if (callee.module === 'fs' && FS_PATH_FUNCTIONS.has(callee.fn)) {
-      if (this.tainted(target)) {
+      if (this.unguardedPath(path, target)) {
         this.add('VS-PATH', path.node, 'HIGH', `사용자 입력으로 만든 경로를 fs.${callee.fn}()에 사용합니다.`);
       }
       return;
@@ -688,7 +928,7 @@ class FileAnalyzer {
     if (callee.root && RESPONSE_OBJECTS.has(callee.root) && ['sendFile', 'download'].includes(callee.fn)) {
       const options = args.find((a, i) => i > 0 && a.isObjectExpression());
       if (objectProp(options?.node, 'root')) return;
-      if (this.tainted(target)) {
+      if (this.unguardedPath(path, target)) {
         this.add('VS-PATH', path.node, 'HIGH', `사용자 입력으로 만든 경로의 파일을 ${callee.fn}()로 응답합니다.`);
       }
     }
@@ -854,6 +1094,10 @@ class FileAnalyzer {
     if (node.computed) return;
     const key = propName(node.key);
     if (!key) return;
+    if (key === '$where') {
+      this.checkWhere(path.get('value') as AnyPath, node);
+      return;
+    }
     // swig·nunjucks { autoescape: false }, Handlebars { noEscape: true }
     if (
       (key === 'autoescape' && node.value.type === 'BooleanLiteral' && !node.value.value) ||
@@ -1072,8 +1316,56 @@ class FileAnalyzer {
           this.tainted(code) ? 'HIGH' : 'MEDIUM',
           `vm.${fn}() 로 동적 코드를 실행합니다. vm 은 보안 경계가 아닙니다.`,
         );
+      } else if (code?.node && this.sandboxEvaluatesInput(code, args[1])) {
+        this.add(
+          'VS-EVAL',
+          path.node,
+          'HIGH',
+          `vm.${fn}() 샌드박스 안에서 사용자 입력을 eval 계열 함수로 실행합니다. vm 은 보안 경계가 아닙니다.`,
+        );
       }
+      return;
     }
+    // notevil·safe-eval 처럼 "안전한 eval" 라이브러리도 탈출 사례가 있어 사용자 입력 실행은 위험하다.
+    if (module === 'safe-eval' && code?.node && !isStaticValue(code)) {
+      const tainted = this.tainted(code);
+      this.add(
+        'VS-EVAL',
+        path.node,
+        tainted ? 'HIGH' : 'MEDIUM',
+        `샌드박스 eval 라이브러리로 ${tainted ? '사용자 입력' : '동적 문자열'}을 실행합니다. 샌드박스 탈출이 알려져 있어 eval 과 같은 위험입니다.`,
+      );
+    }
+  }
+
+  /**
+   * vm.runInContext('safeEval(orderLinesData)', sandbox) 처럼 코드는 고정이어도
+   * 샌드박스에 넣은 eval 계열 함수에 사용자 입력을 넘기는지 (코드 문자열을 따로 구문 분석해 확인).
+   */
+  private sandboxEvaluatesInput(code: AnyPath, context: AnyPath | undefined): boolean {
+    const segments = stringSegments(code);
+    const sandbox = contextObject(context);
+    if (!segments || dynamicPaths(segments).length > 0 || !sandbox) return false;
+    const values = new Map<string, AnyPath>();
+    for (const prop of sandbox.get('properties') as AnyPath[]) {
+      const key = prop.isObjectProperty() && !prop.node.computed ? propName(prop.node.key) : null;
+      if (key) values.set(key, prop.get('value') as AnyPath);
+    }
+    let ast: t.File;
+    try {
+      ast = parse(staticText(segments), { sourceType: 'script', errorRecovery: true }) as unknown as t.File;
+    } catch {
+      return false;
+    }
+    let found = false;
+    traverse(ast, {
+      CallExpression: (p) => {
+        const { callee, arguments: callArgs } = p.node;
+        if (found || callee.type !== 'Identifier' || !/eval|function/i.test(callee.name)) return;
+        found = callArgs.some((a) => a.type === 'Identifier' && this.tainted(values.get(a.name)));
+      },
+    });
+    return found;
   }
 
   newExpression(path: AnyPath): void {

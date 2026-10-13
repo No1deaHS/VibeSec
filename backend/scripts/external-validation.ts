@@ -16,6 +16,7 @@ import {
   KNOWN_VULNS,
   type KnownVuln,
   LINE_WINDOW,
+  NOSQL_VULNS,
   OUT_OF_SCOPE,
   PROJECTS,
   TRIAGE,
@@ -90,8 +91,10 @@ const hits = (k: KnownVuln, f: Located) =>
   f.path === k.path &&
   Math.abs(f.startLine - k.line) <= LINE_WINDOW;
 
+const ALL_KNOWN = [...KNOWN_VULNS, ...NOSQL_VULNS];
+
 function verdictOf(f: Located): { verdict: 'TP' | 'FP' | null; reason: string } {
-  if (KNOWN_VULNS.some((k) => hits(k, f))) return { verdict: 'TP', reason: '알려진 취약점' };
+  if (ALL_KNOWN.some((k) => hits(k, f))) return { verdict: 'TP', reason: '알려진 취약점' };
   const triage = TRIAGE.find(
     (t) =>
       t.project === f.project &&
@@ -114,16 +117,23 @@ for (const project of PROJECTS) {
 }
 
 // ── Recall ──
-const detected = KNOWN_VULNS.filter((k) => all.some((f) => hits(k, f)));
+const detected = ALL_KNOWN.filter((k) => all.some((f) => hits(k, f)));
+const countIn = (list: KnownVuln[]) => list.filter((k) => detected.includes(k)).length;
 console.log(
-  `\n[Recall] 알려진 취약점 ${KNOWN_VULNS.length}건 중 ${detected.length}건 탐지 (${pct(detected.length, KNOWN_VULNS.length)})`,
+  `\n[Recall] 알려진 취약점 ${ALL_KNOWN.length}건 중 ${detected.length}건 탐지 (${pct(detected.length, ALL_KNOWN.length)})`,
+);
+console.log(
+  `  처음 정답(규칙 12종 범위): ${countIn(KNOWN_VULNS)}/${KNOWN_VULNS.length} (${pct(countIn(KNOWN_VULNS), KNOWN_VULNS.length)})`,
+);
+console.log(
+  `  VS-NOSQL 추가분: ${countIn(NOSQL_VULNS)}/${NOSQL_VULNS.length} (${pct(countIn(NOSQL_VULNS), NOSQL_VULNS.length)})`,
 );
 for (const project of PROJECTS) {
-  const known = KNOWN_VULNS.filter((k) => k.project === project.name);
+  const known = ALL_KNOWN.filter((k) => k.project === project.name);
   const found = known.filter((k) => detected.includes(k)).length;
   console.log(`  ${project.name}: ${found}/${known.length} (${pct(found, known.length)})`);
 }
-for (const k of KNOWN_VULNS) {
+for (const k of ALL_KNOWN) {
   const mark = detected.includes(k) ? '✅' : '❌';
   console.log(`  ${mark} ${k.id.padEnd(18)} ${k.rule.padEnd(11)} ${k.path}:${k.line} — ${k.note}`);
 }
@@ -168,5 +178,7 @@ if (pending.length) {
   }
 }
 
-console.log('\n[규칙 범위 밖] Recall 에 넣지 않은 알려진 취약점');
-for (const o of OUT_OF_SCOPE) console.log(`  ${o.id.padEnd(18)} ${o.project}/${o.path}:${o.line} — ${o.note}`);
+if (OUT_OF_SCOPE.length) {
+  console.log('\n[규칙 범위 밖] Recall 에 넣지 않은 알려진 취약점');
+  for (const o of OUT_OF_SCOPE) console.log(`  ${o.id.padEnd(18)} ${o.project}/${o.path}:${o.line} — ${o.note}`);
+}

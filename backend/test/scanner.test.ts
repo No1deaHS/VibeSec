@@ -8,7 +8,7 @@ import { classifyFile } from '../src/scanner/languages.js';
 import { isLikelySecretValue, maskSecrets } from '../src/scanner/secrets.js';
 import { extractContext } from '../src/scanner/snippet.js';
 
-describe('탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5, HTML 사례 포함)', () => {
+describe('탐지 정확도 벤치마크 (규칙 13종 × 취약 5 + 안전 5 + 추가 사례)', () => {
   it.each(BENCHMARK_CASES.map((c) => [c.id, c] as const))('%s', (_id, testCase) => {
     expect(detects(testCase)).toBe(testCase.expected === 'vulnerable');
   });

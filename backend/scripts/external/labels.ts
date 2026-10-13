@@ -25,7 +25,7 @@ export const PROJECTS: ExternalProject[] = [
   },
 ];
 
-/** 규칙 12종의 범위 안에 있는 알려진 취약점 (Recall 분모) */
+/** 처음 측정 때 정한 알려진 취약점 (규칙 12종 범위, Recall 분모) */
 export interface KnownVuln {
   id: string;
   project: string;
@@ -195,25 +195,51 @@ export const KNOWN_VULNS: KnownVuln[] = [
   },
 ];
 
-/** 규칙 12종 밖이라 Recall 에는 넣지 않고 범위 공백으로만 보고하는 취약점 */
-export const OUT_OF_SCOPE = [
+/**
+ * VS-NOSQL 규칙을 추가하며 범위에 들어온 알려진 취약점.
+ * 처음 정답 17건과 따로 세어 개선 전·후 비교가 섞이지 않게 한다.
+ */
+export const NOSQL_VULNS: KnownVuln[] = [
   {
     id: 'JS-NOSQL-REVIEWS',
     project: 'juice-shop',
+    rule: 'VS-NOSQL',
     path: 'routes/updateProductReviews.ts',
     line: 18,
     source: 'vuln-line noSqlReviewsChallenge',
-    note: 'NoSQL 인젝션 (MongoDB update 조건에 req.body.id)',
+    note: '연산자 주입 (MongoDB update 조건에 req.body.id)',
+  },
+  {
+    id: 'JS-NOSQL-ORDERS',
+    project: 'juice-shop',
+    rule: 'VS-NOSQL',
+    path: 'routes/trackOrder.ts',
+    line: 18,
+    source: 'challenges.yml noSqlOrdersChallenge',
+    note: "$where 에 주문 ID 결합 (' || true || ')",
+  },
+  {
+    id: 'JS-NOSQL-SLEEP',
+    project: 'juice-shop',
+    rule: 'VS-NOSQL',
+    path: 'routes/showProductReviews.ts',
+    line: 36,
+    source: 'challenges.yml noSqlCommandChallenge',
+    note: '$where 에 상품 ID 결합 (sleep 으로 서버 지연)',
   },
   {
     id: 'NG-NOSQL-WHERE',
     project: 'nodegoat',
+    rule: 'VS-NOSQL',
     path: 'app/data/allocations-dao.js',
     line: 78,
     source: 'tutorial a1.html',
-    note: 'NoSQL 인젝션 ($where 에 threshold 결합, routes/allocations.js 에서 전달)',
+    note: '$where 에 threshold 결합 (routes/allocations.js 에서 전달)',
   },
 ];
+
+/** 규칙 범위 밖이라 Recall 에는 넣지 않고 범위 공백으로만 보고하는 취약점 (현재 없음) */
+export const OUT_OF_SCOPE: Array<Omit<KnownVuln, 'rule'>> = [];
 
 /** 정답 목록에 없는 탐지의 판정 (Precision 계산용). path 는 정확한 경로 또는 정규식 */
 export interface Triage {
@@ -270,6 +296,20 @@ export const TRIAGE: Triage[] = [
     path: 'lib/insecurity.ts',
     verdict: 'TP',
     reason: '공개 키 검증에 알고리즘 미고정 (알고리즘 혼동)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-NOSQL',
+    path: /^data\/static\/codefixes\/(forgedReviewChallenge_\d(_correct)?|noSqlReviewsChallenge_[12])\.ts$/,
+    verdict: 'TP',
+    reason: 'typeof 검사 없이 req.body.id 를 조건에 사용 (NoSQL 오답 수정안·다른 챌린지 수정안)',
+  },
+  {
+    project: 'juice-shop',
+    rule: 'VS-NOSQL',
+    path: 'routes/likeProductReviews.ts',
+    verdict: 'TP',
+    reason: 'req.body.id 를 조건에 그대로 사용 (연산자 객체로 다른 리뷰 조회·좋아요)',
   },
   // Juice Shop: 오탐
   {

@@ -2,7 +2,8 @@
  * 탐지 정확도 벤치마크 데이터셋: 규칙 12종 × (취약 5 + 안전 5) = 120 케이스
  * + 실제 프로젝트에서 놓쳤던 HTML 인라인 스크립트 XSS 사례 (취약 2 + 안전 2)
  * + HTML 이벤트 속성·javascript: URL·링크 주소 대입 XSS 사례 (취약 4 + 안전 4)
- * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9) = 149 케이스.
+ * + 외부 검증(Juice Shop·NodeGoat)에서 드러난 유형 (취약 8 + 안전 9)
+ * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2) = 169 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -145,6 +146,113 @@ router.get('/logs', async (req, res) => {
   const rows = await db.query(\`SELECT * FROM logs ORDER BY created_at DESC LIMIT \${limit}\`);
   res.json(rows);
 });`,
+  ),
+
+  // ── VS-NOSQL ─────────────────────────────────────────────
+  v(
+    'VS-NOSQL',
+    1,
+    'routes/login.js',
+    `
+router.post('/login', async (req, res) => {
+  const user = await User.findOne({ email: req.body.email, password: req.body.password });
+  res.json(user);
+});`,
+  ),
+  v(
+    'VS-NOSQL',
+    2,
+    'routes/users.js',
+    `
+router.post('/users/find', async (req, res) => {
+  const { username } = req.body;
+  res.json(await db.collection('users').findOne({ username }));
+});`,
+  ),
+  v(
+    'VS-NOSQL',
+    3,
+    'routes/reviews.ts',
+    `
+export const update = ({ body }: Request, res: Response) =>
+  reviews.updateMany({ _id: body.id }, { $set: { message: body.message } }).then((r) => res.json(r));`,
+  ),
+  v(
+    'VS-NOSQL',
+    4,
+    'routes/track.ts',
+    `
+export const track = (req: Request, res: Response) =>
+  orders.find({ $where: \`this.orderId === '\${req.params.id}'\` }).then((o) => res.json(o));`,
+  ),
+  v(
+    'VS-NOSQL',
+    5,
+    'data/allocations-dao.js',
+    `
+function getByThreshold(userId, threshold, callback) {
+  allocations.find({ $where: \`this.userId == \${parseInt(userId, 10)} && this.stocks > '\${threshold}'\` }).toArray(callback);
+}`,
+  ),
+  s(
+    'VS-NOSQL',
+    1,
+    'routes/login.js',
+    `
+router.post('/login', async (req, res) => {
+  const user = await User.findOne({ email: String(req.body.email) });
+  res.json(user && (await bcrypt.compare(String(req.body.password), user.hash)));
+});`,
+  ),
+  s(
+    'VS-NOSQL',
+    2,
+    'routes/users.js',
+    `
+router.post('/users/find', async (req, res) => {
+  const { username } = UserQuery.parse(req.body);
+  res.json(await db.collection('users').findOne({ username }));
+});`,
+  ),
+  s(
+    'VS-NOSQL',
+    3,
+    'routes/basket.ts',
+    `
+export const find = (req: Request, res: Response) =>
+  BasketModel.findOne({ where: { id: req.body.id, UserId: req.body.userId } }).then((b) => res.json(b));`,
+  ),
+  s(
+    'VS-NOSQL',
+    4,
+    'routes/orders.ts',
+    `
+export const deliver = (req: Request, res: Response) =>
+  orders.update({ _id: req.params.id }, { $set: { delivered: true } }).then(() => res.end());`,
+  ),
+  s(
+    'VS-NOSQL',
+    5,
+    'data/allocations-dao.js',
+    `
+function getByThreshold(userId, threshold, callback) {
+  const parsed = parseInt(threshold, 10);
+  allocations.find({ $where: \`this.userId == \${parseInt(userId, 10)} && this.stocks > \${parsed}\` }).toArray(callback);
+}`,
+  ),
+
+  s(
+    'VS-NOSQL',
+    6,
+    'routes/updateProductReviews.ts',
+    `
+export const updateProductReviews = () => (req: Request, res: Response) => {
+  if (typeof req.body.id !== 'string') {
+    res.status(400).send();
+    return;
+  }
+  db.reviewsCollection.update({ _id: req.body.id }, { $set: { message: req.body.message } }).then((r) => res.json(r));
+};`,
   ),
 
   // ── VS-CMDI ──────────────────────────────────────────────
@@ -748,6 +856,71 @@ app.post('/notes', (req, res) => {
   fs.writeFileSync('./data/notes.txt', req.body.content);
   res.sendStatus(201);
 });`,
+  ),
+
+  // if 문 검증: 정규화한 경로의 startsWith·'/' 포함 차단은 안전, 원본 입력의 startsWith·반대 분기는 취약
+  v(
+    'VS-PATH',
+    6,
+    'routes/public.js',
+    `
+router.get('/public', (req, res) => {
+  if (req.query.file.startsWith('public/')) {
+    fs.readFile(req.query.file, 'utf8', (err, data) => res.send(data));
+  }
+});`,
+  ),
+  v(
+    'VS-PATH',
+    7,
+    'routes/files.js',
+    `
+router.get('/files/:name', (req, res) => {
+  const name = req.params.name;
+  if (name.includes('..')) {
+    return res.sendFile(path.join(__dirname, 'files', name));
+  }
+  res.status(404).end();
+});`,
+  ),
+  s(
+    'VS-PATH',
+    6,
+    'routes/keyServer.ts',
+    `
+export const serveKeyFiles = () => ({ params }: Request, res: Response, next: NextFunction) => {
+  const file = params.file;
+  if (!file.includes('/')) {
+    res.sendFile(path.resolve('encryptionkeys/', file));
+  } else {
+    next(new Error('File names cannot contain forward slashes!'));
+  }
+};`,
+  ),
+  s(
+    'VS-PATH',
+    7,
+    'server.ts',
+    `
+app.use('/infrastructure', (req, res, next) => {
+  const filePath = path.resolve('infrastructure', path.normalize(req.path));
+  if (!filePath.startsWith(path.resolve('infrastructure')) || filePath.endsWith('README.md')) {
+    return res.status(403).end();
+  }
+  fs.readFile(filePath, 'utf8', (err, data) => (err ? next() : res.send(data)));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    8,
+    'routes/profileImage.ts',
+    `
+export const upload = (req: Request, res: Response) => {
+  const url = req.body.imageUrl;
+  const ext = ['jpg', 'jpeg', 'png'].includes(url.split('.').pop()) ? url.split('.').pop() : 'jpg';
+  fs.createWriteStream(\`uploads/\${req.user.id}.\${ext}\`);
+  res.end();
+};`,
   ),
 
   // ── VS-SSRF ──────────────────────────────────────────────
@@ -1516,5 +1689,49 @@ app.get('/double', (req, res) => {
 function poll(task) {
   setInterval(task, 5000);
 }`,
+  ),
+  // 샌드박스 eval: 코드는 고정이어도 샌드박스의 eval 함수에 입력을 넘기면 실행된다
+  v(
+    'VS-EVAL',
+    6,
+    'routes/b2bOrder.ts',
+    `
+import vm from 'node:vm';
+import { eval as safeEval } from 'notevil';
+export const b2bOrder = () => ({ body }: Request, res: Response) => {
+  const orderLinesData = body.orderLinesData || '';
+  const sandbox = { safeEval, orderLinesData };
+  vm.createContext(sandbox);
+  vm.runInContext('safeEval(orderLinesData)', sandbox, { timeout: 2000 });
+  res.json({ ok: true });
+};`,
+  ),
+  v(
+    'VS-EVAL',
+    7,
+    'routes/calc.js',
+    `
+const safeEval = require('safe-eval');
+router.post('/calc', (req, res) => res.json({ result: safeEval(req.body.expression) }));`,
+  ),
+  s(
+    'VS-EVAL',
+    6,
+    'routes/report.js',
+    `
+const vm = require('vm');
+router.post('/report', (req, res) => {
+  const context = { items: req.body.items, total: 0 };
+  vm.runInNewContext('for (const i of items) total += i.price', context);
+  res.json({ total: context.total });
+});`,
+  ),
+  s(
+    'VS-EVAL',
+    7,
+    'lib/rules.js',
+    `
+const safeEval = require('safe-eval');
+const DEFAULT_LIMIT = safeEval('60 * 60 * 24');`,
   ),
 ];

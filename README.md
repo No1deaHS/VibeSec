@@ -6,7 +6,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 
 | 기능 | 내용 |
 |---|---|
-| F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 12종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
+| F1. 코드 업로드 → 보안 스캔 | 폴더/파일 선택 또는 코드 붙여넣기 → `202 Accepted` 즉시 응답 → 워커가 AST 규칙 13종 탐지 → AI(Claude) 검증·리팩토링 생성 → 점수 계산 |
 | F2. 결과 조회 | 보안 점수·심각도 분포, 취약점 목록·필터, 코드 하이라이팅, 원본↔추천 코드 비교, 채택/오탐 신고 피드백 |
 
 2차 범위(미구현): GitHub OAuth·Webhook·PR 스캔/코멘트, 프로젝트 단위 추이 대시보드, SSE 실시간 진행, 추천 재생성·버전 관리, Refresh Token, zip 업로드.
@@ -28,7 +28,7 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts`), 시크릿 패턴(`secrets.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 점수 |
 | `backend/src/routes` | REST API 15개 (+ `/health`) |
-| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 12종 × 취약 5 + 안전 5 + HTML·DOM XSS 12 + 외부 검증 유형 17 = 149건) |
+| `backend/src/benchmark` | 탐지 정확도 벤치마크 (규칙 13종 × 취약 5 + 안전 5 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 169건) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -108,11 +108,12 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 ---
 
-## 탐지 규칙 (12종, OWASP Top 10 2021)
+## 탐지 규칙 (13종, OWASP Top 10 2021)
 
 | 코드 | 취약점 | OWASP | CWE | 기본 심각도 |
 |---|---|---|---|---|
 | VS-SQLI | SQL Injection | A03 | CWE-89 | CRITICAL |
+| VS-NOSQL | NoSQL Injection (MongoDB 연산자 주입·`$where`) | A03 | CWE-943 | HIGH |
 | VS-CMDI | OS Command Injection | A03 | CWE-78 | CRITICAL |
 | VS-XSS | Cross-Site Scripting | A03 | CWE-79 | HIGH |
 | VS-SECRET | 하드코딩된 API Key·비밀번호 | A07 | CWE-798 | CRITICAL |
@@ -144,23 +145,25 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
 
-현재 벤치마크 결과: 12종 · 149건 · Precision 100% · Recall 100%.
+현재 벤치마크 결과: 13종 · 169건 · Precision 100% · Recall 100%.
 > ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 그래서 아래 외부 검증을 함께 봅니다.
 
 ### 외부 검증 (공개 취약 프로젝트)
 
 `npm run validate:external` — OWASP Juice Shop·NodeGoat 를 고정 커밋으로 내려받아(`.cache/external`, 코드는 실행하지 않음) 정적 분석 단계만 측정합니다.
 
-- **Recall 정답**: 각 프로젝트가 스스로 밝힌 취약점 중 규칙 12종 범위의 17건 (Juice Shop 의 `vuln-code-snippet` 표시·챌린지 목록, NodeGoat 튜토리얼). 출처는 `scripts/external/labels.ts` 에 함께 기록
+- **Recall 정답**: 각 프로젝트가 스스로 밝힌 취약점 (Juice Shop 의 `vuln-code-snippet` 표시·챌린지 목록, NodeGoat 튜토리얼). 처음 정한 규칙 12종 범위 17건 + VS-NOSQL 추가로 범위에 들어온 4건. 출처는 `scripts/external/labels.ts` 에 함께 기록
 - **Precision**: 모든 탐지를 TP/FP 로 판정한 기록 기준. 새 탐지는 "판정 대기"로 표시되어 확인 후 기록에 추가
 
 | 시점 | Recall | Precision (시크릿 외) | Precision (시크릿) | Precision (전체) |
 |---|---|---|---|---|
-| 개선 전 | 11/17 = 64.7% | 66.7% | 14.6% | 21.3% |
-| 개선 후 | **16/17 = 94.1%** | 70.9% | **100%** | **81.2%** |
+| 1차 측정 | 11/17 = 64.7% | 66.7% | 14.6% | 21.3% |
+| 1차 개선 | 16/17 = 94.1% | 70.9% | 100% | 81.2% |
+| 2차 개선 (현재) | **17/17 = 100%**, NoSQL 포함 **21/21** | **82.8%** | **100%** | **88.3%** |
 
-개선 내용: 테스트·번역 파일의 이름 기반 시크릿 제외, 요청 객체 구조 분해(`({ query }: Request, res)`) 추적, Angular `bypassSecurityTrust*`, 알고리즘을 고정하지 않은 JWT 검증(express-jwt·jws·공개 키), 템플릿 `autoescape: false`.
-남은 한계: vm 샌드박스 안의 eval(1건 미탐), `if (!x.includes('/'))`·`startsWith` 같은 if 문 검증을 인식하지 못한 경로 오탐(4건), NoSQL 인젝션은 규칙 범위 밖. 정적 단계 수치이며 실제 스캔에서는 AI 검증이 문맥 오탐을 한 번 더 거릅니다.
+1차 개선: 테스트·번역 파일의 이름 기반 시크릿 제외, 요청 객체 구조 분해(`({ query }: Request, res)`) 추적, Angular `bypassSecurityTrust*`, 알고리즘을 고정하지 않은 JWT 검증(express-jwt·jws·공개 키), 템플릿 `autoescape: false`.
+2차 개선: VS-NOSQL 규칙 추가(요청 본문·쿼리 값을 그대로 넣은 MongoDB 조건, `$where` 문자열 결합), vm 샌드박스 안의 eval 계열 함수·`notevil`·`safe-eval` 실행 탐지, if 문 검증 인식(`if (!file.includes('/'))`·정규화 경로의 `startsWith` 조기 반환·`typeof x === 'string'`), 배열 리터럴 허용 목록 조건식(`['jpg', 'png'].includes(ext) ? ext : 'jpg'`).
+남은 오탐 11건은 문맥 판단이 필요한 유형(난수로 만든 eval 식, 서버가 만든 SVG, 챌린지 판정용 jwt.decode, 빌드 스크립트 등)이며, 정적 단계 수치라 실제 스캔에서는 AI 검증이 한 번 더 거릅니다.
 
 ---
 
@@ -174,7 +177,7 @@ npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처�
 npm run lint && npm run typecheck
 ```
 
-- `test/scanner.test.ts`: 벤치마크 149건, 위치 계산(HTML 속성 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
+- `test/scanner.test.ts`: 벤치마크 169건, 위치 계산(HTML 속성 포함), 시크릿 마스킹·테스트/번역 파일 처리, 경로 검증, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·UNVERIFIED 폴백
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표, 권한(404)·검증·413·429
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, 복구·정리 작업

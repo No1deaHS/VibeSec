@@ -205,20 +205,56 @@ function typeReferenceName(node: t.Node): string | null {
  * 요청 핸들러의 첫 매개변수를 구조 분해한 값이 요청 입력(query·body·params …)인지.
  * 핸들러 판단: 타입이 …Request 이거나, 두 번째 매개변수 이름이 res·reply 등인 함수.
  */
-function isDestructuredRequestParam(param: AnyPath, identifier: t.Identifier): boolean {
+function destructuredRequestChain(param: AnyPath, identifier: t.Identifier): string[] | null {
   const fn = param.parentPath;
-  if (!fn?.isFunction()) return false;
+  if (!fn?.isFunction()) return null;
   const params = (fn.node as t.Function).params;
-  if (params[0] !== param.node) return false;
+  if (params[0] !== param.node) return null;
   const pattern = param.node.type === 'AssignmentPattern' ? (param.node as t.AssignmentPattern).left : param.node;
-  if (pattern.type !== 'ObjectPattern') return false;
+  if (pattern.type !== 'ObjectPattern') return null;
   const second = params[1];
   const isHandler =
     /Request$/.test(typeReferenceName(pattern) ?? '') ||
     (second?.type === 'Identifier' && RESPONSE_PARAMS.has(second.name));
-  if (!isHandler) return false;
-  const keys = patternKeys(pattern, identifier);
-  return !!keys?.length && isSourceChain(['req', ...keys]);
+  const keys = isHandler ? patternKeys(pattern, identifier) : null;
+  return keys?.length && isSourceChain(['req', ...keys]) ? ['req', ...keys] : null;
+}
+
+const isDestructuredRequestParam = (param: AnyPath, identifier: t.Identifier): boolean =>
+  destructuredRequestChain(param, identifier) !== null;
+
+/**
+ * 가공 없이 꺼낸 요청 값의 경로: req.body.id → ['req','body','id'].
+ * const { id } = req.body, ({ body }: Request) 의 body.id 처럼 변수·구조 분해를 따라가고,
+ * String()·템플릿·메서드 호출로 가공한 값이면 null (객체가 그대로 들어올 수 없으므로).
+ */
+export function requestChain(rawPath: AnyPath | null | undefined, depth = 0): string[] | null {
+  if (!rawPath?.node || depth > 4) return null;
+  const path = unwrap(rawPath);
+  const node = path.node as t.Node;
+  if (node.type === 'MemberExpression' || node.type === 'OptionalMemberExpression') {
+    const chain = memberChain(node);
+    if (!chain) return null;
+    if (isSourceChain(chain)) return chain;
+    let root: AnyPath = path;
+    while (root.isMemberExpression() || root.isOptionalMemberExpression()) root = root.get('object') as AnyPath;
+    const base = requestChain(root, depth + 1);
+    return base ? [...base, ...chain.slice(1)] : null;
+  }
+  if (node.type !== 'Identifier') return null;
+  const binding = path.scope.getBinding(node.name);
+  if (!binding) return null;
+  const decl = binding.path as AnyPath;
+  if (binding.kind === 'param') return destructuredRequestChain(decl, binding.identifier);
+  if (!decl.isVariableDeclarator()) return null;
+  const init = decl.get('init') as AnyPath;
+  if (!init.node) return null;
+  const keys = patternKeys((decl.node as t.VariableDeclarator).id, binding.identifier) ?? [];
+  const base = requestChain(init, depth + 1);
+  if (base) return [...base, ...keys];
+  // const { query } = req
+  const chain = memberChain(unwrap(init).node);
+  return chain && isSourceChain([...chain, ...keys]) ? [...chain, ...keys] : null;
 }
 
 export function calleeChain(callee: t.Node): string[] | null {
@@ -545,16 +581,17 @@ export function isGuardedConditional(rawPath: AnyPath | null | undefined, depth 
   }
   if (node.type !== 'ConditionalExpression') return false;
   let guarded = false;
+  // ['jpg', 'png'].includes(x) 처럼 배열 리터럴에서 부른 메서드도 이름으로 본다.
+  const methodOf = (callee: t.Node) => calleeChain(callee)?.at(-1) ?? propertyName(callee) ?? '';
   (path.get('test') as AnyPath).traverse({
     CallExpression(inner: AnyPath) {
-      const chain = calleeChain((inner.node as t.CallExpression).callee);
-      const method = chain?.[chain.length - 1];
-      if (method && (GUARD_METHODS.has(method) || /^(?:is|validate|check)[A-Z]/.test(method))) guarded = true;
+      const method = methodOf((inner.node as t.CallExpression).callee);
+      if (GUARD_METHODS.has(method) || /^(?:is|validate|check)[A-Z]/.test(method)) guarded = true;
     },
   });
   if (!guarded) {
     const test = node.test;
-    guarded = test.type === 'CallExpression' && GUARD_METHODS.has(calleeChain(test.callee)?.at(-1) ?? '');
+    guarded = test.type === 'CallExpression' && GUARD_METHODS.has(methodOf(test.callee));
   }
   return guarded;
 }
