@@ -584,6 +584,35 @@ AI 가 추천한 \`react-auth-helper-pro\` 같은 그럴듯한 이름이 실제�
   },
 ];
 
+/** 공개 API·프런트엔드 가이드가 쓰는 규칙 정보 */
+export const toPublicRule = (rule: Rule) => ({
+  code: rule.code,
+  name: rule.name,
+  owasp: rule.owasp,
+  owaspName: OWASP_NAMES[rule.owasp],
+  cwe: rule.cwe,
+  severity: rule.severity,
+  languages: [...rule.languages],
+  description: rule.description,
+});
+
+/**
+ * 프런트엔드가 보안 가이드를 빌드 때 HTML 로 렌더링하는 데 쓰는 규칙 카탈로그(JSON).
+ * scripts/export-rules.ts 가 frontend/src/generated/rules.json 으로 쓰고, 테스트가 최신인지 확인한다.
+ */
+export const serializeRuleCatalog = (): string => {
+  const json = JSON.stringify(
+    RULES.map((rule) => ({ ...toPublicRule(rule), guideMd: rule.guideMd })),
+    null,
+    2,
+  );
+  // 프런트엔드 Biome 포맷과 같게 짧은 문자열 배열(languages)은 한 줄로 쓴다
+  return `${json.replace(
+    /\[\n\s+("[^"\n]*"(?:,\n\s+"[^"\n]*")*)\n\s+\]/g,
+    (_, items: string) => `[${items.split(/,\n\s+/).join(', ')}]`,
+  )}\n`;
+};
+
 const RULES_BY_CODE = new Map<string, Rule>(RULES.map((rule) => [rule.code, rule]));
 
 export function findRule(code: string): Rule | undefined {

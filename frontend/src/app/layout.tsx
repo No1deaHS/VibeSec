@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import Link from "next/link";
 import { Nav } from "@/components/Nav";
 import { AuthProvider } from "@/lib/auth";
+import { SITE_URL } from "@/lib/site";
 import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
@@ -12,9 +13,13 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "VibeSec — AI 코드 보안 점검",
+  metadataBase: SITE_URL,
+  title: {
+    default: "VibeSec — AI·바이브 코딩으로 만든 코드의 보안 취약점 점검",
+    template: "%s | VibeSec",
+  },
   description:
-    "AI 보조 코딩으로 만든 코드의 보안 취약점을 점검하고 안전한 리팩토링 코드를 추천합니다.",
+    "Cursor·Copilot·Claude 로 만든 JavaScript·TypeScript 코드에서 SQL Injection·XSS·노출된 API 키·Supabase RLS 미설정을 찾고, 안전한 수정 코드를 추천합니다.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

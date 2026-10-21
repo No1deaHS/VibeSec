@@ -1,31 +1,35 @@
-"use client";
-
+import type { Metadata } from "next";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { notFound } from "next/navigation";
 import { Markdown } from "@/components/Markdown";
 import { SeverityBadge } from "@/components/Severity";
-import { Card, ErrorBox, Loading } from "@/components/ui";
-import { ApiError, apiFetch } from "@/lib/api";
-import type { RuleDetail } from "@/lib/types";
+import { Card } from "@/components/ui";
+import { findRule, guideDescription, guideTitle, RULES } from "@/lib/rules";
 
-export default function RulePage() {
-  const { ruleCode } = useParams<{ ruleCode: string }>();
-  const [rule, setRule] = useState<RuleDetail | null>(null);
-  const [error, setError] = useState<string | null>(null);
+// 가이드는 규칙 카탈로그로 빌드 때 모두 만든다. 카탈로그에 없는 코드는 404.
+export const dynamicParams = false;
 
-  useEffect(() => {
-    apiFetch<RuleDetail>(`/rules/${encodeURIComponent(ruleCode)}`)
-      .then((r) => setRule(r.data))
-      .catch((e) =>
-        setError(
-          e instanceof ApiError ? e.message : "가이드를 불러오지 못했습니다",
-        ),
-      );
-  }, [ruleCode]);
+export function generateStaticParams() {
+  return RULES.map((rule) => ({ ruleCode: rule.code }));
+}
 
-  if (error) return <ErrorBox message={error} />;
-  if (!rule) return <Loading />;
+export async function generateMetadata({
+  params,
+}: PageProps<"/rules/[ruleCode]">): Promise<Metadata> {
+  const rule = findRule((await params).ruleCode);
+  if (!rule) return {};
+  return {
+    title: guideTitle(rule),
+    description: guideDescription(rule),
+    alternates: { canonical: `/rules/${rule.code}` },
+  };
+}
+
+export default async function RulePage({
+  params,
+}: PageProps<"/rules/[ruleCode]">) {
+  const rule = findRule((await params).ruleCode);
+  if (!rule) notFound();
 
   return (
     <>

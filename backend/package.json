@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "benchmark": "tsx scripts/benchmark.ts",
+    "export:rules": "tsx scripts/export-rules.ts",
     "validate:external": "tsx scripts/external-validation.ts"
   },
   "dependencies": {

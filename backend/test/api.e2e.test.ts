@@ -1035,6 +1035,10 @@ describe('공통 규격', () => {
     const rule = (await app.inject({ method: 'GET', url: '/api/v1/rules/VS-JWT' })).json().data;
     expect(rule.guideMd).toContain('## 안전한 코드');
     expect((await app.inject({ method: 'GET', url: '/api/v1/rules/VS-NOPE' })).statusCode).toBe(404);
+    for (const { code } of RULES) {
+      const res = await app.inject({ method: 'GET', url: `/api/v1/rules/${code}` });
+      expect(res.statusCode, code).toBe(200);
+    }
   });
 
   it('OpenAPI 문서에 MVP API 15개와 2차 범위 API 가 등재된다', async () => {

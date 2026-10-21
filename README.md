@@ -77,7 +77,9 @@ cd frontend && npm install
 npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프록시)
 ```
 
-프로덕션: `npm run build` 후 `npm start` / `npm run start:worker`. 프런트엔드의 `/api/v1` 프록시 주소는 **빌드 시점**의 `BACKEND_URL` 로 정해집니다.
+프로덕션: `npm run build` 후 `npm start` / `npm run start:worker`. 프런트엔드의 `/api/v1` 프록시 주소는 **빌드 시점**의 `BACKEND_URL` 로, canonical·`sitemap.xml`·`robots.txt` 에 쓰는 공개 주소는 **빌드 시점**의 `NEXT_PUBLIC_SITE_URL` 로 정해집니다.
+
+보안 가이드(`/rules`)는 백엔드 규칙에서 생성한 `frontend/src/generated/rules.json` 으로 빌드 때 HTML 을 만듭니다. 규칙을 바꾸면 `cd backend && npm run export:rules` 로 다시 생성하세요 (최신이 아니면 백엔드 테스트가 실패합니다).
 
 ---
 
