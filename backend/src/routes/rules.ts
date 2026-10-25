@@ -69,7 +69,7 @@ export const ruleRoutes: FastifyPluginAsync = async (app) => {
         params: {
           type: 'object',
           required: ['ruleCode'],
-          properties: { ruleCode: { type: 'string', pattern: '^VS-[A-Z]{2,20}$' } },
+          properties: { ruleCode: { type: 'string', pattern: '^VS-[A-Z]{2,20}(-[A-Z]{2,20}){0,2}$' } },
         },
         response: {
           200: {
