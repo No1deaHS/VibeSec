@@ -1,4 +1,8 @@
+import type { Metadata } from "next";
 import { LinkButton } from "@/components/ui";
+
+// 제목·설명은 루트 레이아웃의 기본값을 쓴다.
+export const metadata: Metadata = { alternates: { canonical: "/" } };
 
 const STEPS = [
   {

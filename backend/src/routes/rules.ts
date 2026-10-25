@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { notFound } from '../lib/errors.js';
 import { errorResponses, ok } from '../lib/http.js';
-import { findRule, OWASP_NAMES, RULES, type Rule } from '../scanner/rules.js';
+import { findRule, RULES, type Rule, toPublicRule as toRule } from '../scanner/rules.js';
 
 const ruleProperties = {
   code: { type: 'string' },
@@ -13,17 +13,6 @@ const ruleProperties = {
   languages: { type: 'array', items: { type: 'string' } },
   description: { type: 'string' },
 } as const;
-
-const toRule = (rule: Rule) => ({
-  code: rule.code,
-  name: rule.name,
-  owasp: rule.owasp,
-  owaspName: OWASP_NAMES[rule.owasp],
-  cwe: rule.cwe,
-  severity: rule.severity,
-  languages: [...rule.languages],
-  description: rule.description,
-});
 
 /** 탐지 규칙·개선 가이드 (공개 정보라 인증 없이 조회) */
 export const ruleRoutes: FastifyPluginAsync = async (app) => {

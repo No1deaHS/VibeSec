@@ -2,9 +2,10 @@ import type { Metadata } from "next";
 import { Card, PageHeader } from "@/components/ui";
 
 export const metadata: Metadata = {
-  title: "데이터 처리 안내 — VibeSec",
+  title: "데이터 처리 안내",
   description:
     "VibeSec 이 업로드한 코드와 계정 정보를 어떻게 다루는지 안내합니다.",
+  alternates: { canonical: "/privacy" },
 };
 
 const SECTIONS: Array<{ title: string; items: string[] }> = [
