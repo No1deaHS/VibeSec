@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { OWASP_OPTIONS } from "./owasp";
 import { findRule, guideDescription, guideTitle, RULES } from "./rules";
 import { PUBLIC_PATHS } from "./site";
 
@@ -20,6 +21,13 @@ describe("보안 가이드 카탈로그", () => {
       expect(guideTitle(rule)).toContain(rule.name);
       expect(guideDescription(rule).length, rule.code).toBeLessThanOrEqual(160);
     }
+  });
+});
+
+describe("스캔 결과 OWASP 필터", () => {
+  it("규칙이 쓰는 OWASP 분류와 정확히 같다 (A06 의존성 포함)", () => {
+    const used = [...new Set(RULES.map((r) => r.owasp))].sort();
+    expect(OWASP_OPTIONS.map(([code]) => code)).toEqual(used);
   });
 });
 

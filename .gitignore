@@ -9,6 +9,7 @@ coverage/
 # 시크릿: 실제 값은 로컬 .env 와 GitHub Secrets 에만 둔다.
 .env
 .env.*
+jev_key.txt
 !.env.example
 
 # 도구 산출물
@@ -27,3 +28,5 @@ next-env.d.ts
 /skills-lock.json
 /claude.md
 /CLAUDE.md
+/tools
+SEO_REPORT.md

@@ -14,6 +14,7 @@ import {
   scoreGrade,
   VERDICT_LABEL,
 } from "@/lib/format";
+import { OWASP_OPTIONS } from "@/lib/owasp";
 import { streamSse } from "@/lib/sse";
 import {
   type PageMeta,
@@ -23,16 +24,6 @@ import {
   type Severity,
   type VulnerabilityItem,
 } from "@/lib/types";
-
-const OWASP_OPTIONS = [
-  ["A01", "A01 접근 통제 실패"],
-  ["A02", "A02 암호화 실패"],
-  ["A03", "A03 인젝션"],
-  ["A05", "A05 보안 설정 오류"],
-  ["A07", "A07 인증 실패"],
-  ["A08", "A08 무결성 실패"],
-  ["A10", "A10 SSRF"],
-] as const;
 
 type ReportFormat = "html" | "sarif";
 
