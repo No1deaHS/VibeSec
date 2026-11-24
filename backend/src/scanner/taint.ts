@@ -597,36 +597,95 @@ export function leadingStatic(segments: Segment[]): string {
 export const dynamicPaths = (segments: Segment[]): AnyPath[] =>
   segments.flatMap((s) => (s.kind === 'dynamic' ? [s.path] : []));
 
-const GUARD_METHODS = new Set(['startsWith', 'includes', 'has', 'test', 'match', 'some', 'every']);
+// ── 허용 목록 검증 공통 기준 (VS-PATH·VS-SSRF·VS-REDIRECT) ─────────
+
+/** 검증 조건의 방향: 참일 때 안전한지, 거짓일 때 안전한지 */
+export type Polarity = 'safe-if-true' | 'safe-if-false';
+export const flip = (p: Polarity | null): Polarity | null =>
+  p === 'safe-if-true' ? 'safe-if-false' : p === 'safe-if-false' ? 'safe-if-true' : null;
+
+/** 허용 목록으로 값을 제한한다고 볼 수 있는 검사 함수 이름 (isAllowedHost·checkWhitelist·isTrustedUrl) */
+const ALLOWLIST_NAME = /allow|whitelist|trusted/i;
+/** 뜻이 반대인 이름: 참이면 위험한 값이다 (isDisallowedHost·isNotAllowedPath·isUntrustedUrl) */
+const DENYLIST_NAME = /disallow|not_?allow|not_?whitelist|untrusted/i;
+/** 목록에 들어 있는지 보는 메서드. 목록이 고정 목록일 때만 검증으로 본다 */
+const LIST_METHODS = new Set(['includes', 'has', 'some', 'every']);
+
+export interface GuardContext {
+  /** 규칙이 검사하는 값(경로·URL)을 가리키는 식인지 */
+  isSubject: (node: t.Node) => boolean;
+  /** 사용자 입력이 섞이지 않고 같은 함수 안에서 바뀌지 않는 고정 목록인지 */
+  isTrustedList: (node: t.Node) => boolean;
+}
 
 /**
- * `allowed.includes(x) ? x : '/'` 처럼 검증 조건으로 감싼 값인지.
- * 식별자는 초기값까지 따라간다. 검증 함수 이름만 보는 휴리스틱이며 최종 판단은 AI 검증 단계가 한다.
+ * 허용 목록 검사 호출의 방향 (경로·URL·리다이렉트 검증이 함께 쓴다).
+ * - 이름에 allow·whitelist·trusted 가 든 함수(isAllowedHost(x)): 참이면 안전
+ * - disallow·untrusted 처럼 뜻이 반대인 이름(isDisallowedHost(x)): 참이면 위험, 즉 거짓이면 안전
+ * - LIST.includes(x)·has·some·every: LIST 가 고정 목록일 때만 참이면 안전 (body.allowlist 등은 제외)
+ * isString·isValidUrl·checkPath 처럼 형식만 보는 함수는 is·validate·check 로 시작해도 검증으로 보지 않는다.
  */
-export function isGuardedConditional(rawPath: AnyPath | null | undefined, depth = 0): boolean {
+export function allowlistCallPolarity(node: t.Node, ctx: GuardContext): Polarity | null {
+  if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
+  const callee = node.callee;
+  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
+  if (!name || !(node.arguments as t.Node[]).some(ctx.isSubject)) return null;
+  if (LIST_METHODS.has(name)) {
+    const list =
+      callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee.object : null;
+    return list && ctx.isTrustedList(list) ? 'safe-if-true' : null;
+  }
+  if (DENYLIST_NAME.test(name)) return 'safe-if-false';
+  return ALLOWLIST_NAME.test(name) ? 'safe-if-true' : null;
+}
+
+/** 조건식 전체의 방향: !·&&·|| 를 풀어 검증 호출의 방향을 합친다 (a && b 가 참이면 둘 다 참, a || b 가 거짓이면 둘 다 거짓) */
+function conditionPolarity(node: t.Node, leaf: (n: t.Node) => Polarity | null): Polarity | null {
+  if (node.type === 'ParenthesizedExpression') return conditionPolarity(node.expression, leaf);
+  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(conditionPolarity(node.argument, leaf));
+  if (node.type === 'LogicalExpression' && node.operator !== '??') {
+    const wanted: Polarity = node.operator === '&&' ? 'safe-if-true' : 'safe-if-false';
+    const parts = [conditionPolarity(node.left, leaf), conditionPolarity(node.right, leaf)];
+    return parts.includes(wanted) ? wanted : null;
+  }
+  return leaf(node);
+}
+
+/** 값의 모양을 고정 접두어·정규식으로 확인하는 메서드 (조건식 검증에서 인정) */
+const SHAPE_METHODS = new Set(['startsWith', 'test', 'match']);
+
+export interface ConditionalGuard {
+  /** at 위치에서 본 node 가 고정 목록인지 (analyzer 가 오염 추적으로 판단) */
+  isTrustedList: (at: AnyPath, node: t.Node) => boolean;
+  isTainted: (path: AnyPath) => boolean;
+}
+
+/**
+ * `ALLOWED.includes(x) ? x : '/'` 처럼 검증 조건으로 감싼 값인지. 식별자는 초기값까지 따라간다.
+ * 조건이 참일 때 안전하면 거짓 쪽이, 거짓일 때 안전하면 참 쪽이 사용자 입력이 아니어야 한다
+ * (`isDisallowed(x) ? '/' : x` 는 안전, `ALLOWED.includes(x) ? '/' : x` 는 위험).
+ * 허용 목록 판단은 allowlistCallPolarity 와 같고, startsWith·test·match 로 모양을 확인한 조건도 인정한다.
+ * 이름·모양을 보는 휴리스틱이며 최종 판단은 AI 검증 단계가 한다.
+ */
+export function isGuardedConditional(rawPath: AnyPath | null | undefined, guard: ConditionalGuard, depth = 0): boolean {
   if (!rawPath?.node || depth > 3) return false;
   const path = unwrap(rawPath);
   const node = path.node as t.Node;
   if (node.type === 'Identifier') {
     const decl = path.scope.getBinding(node.name)?.path as AnyPath | undefined;
     if (!decl?.isVariableDeclarator()) return false;
-    return isGuardedConditional(decl.get('init') as AnyPath, depth + 1);
+    return isGuardedConditional(decl.get('init') as AnyPath, guard, depth + 1);
   }
   if (node.type !== 'ConditionalExpression') return false;
-  let guarded = false;
-  // ['jpg', 'png'].includes(x) 처럼 배열 리터럴에서 부른 메서드도 이름으로 본다.
-  const methodOf = (callee: t.Node) => calleeChain(callee)?.at(-1) ?? propertyName(callee) ?? '';
-  (path.get('test') as AnyPath).traverse({
-    CallExpression(inner: AnyPath) {
-      const method = methodOf((inner.node as t.CallExpression).callee);
-      if (GUARD_METHODS.has(method) || /^(?:is|validate|check)[A-Z]/.test(method)) guarded = true;
-    },
-  });
-  if (!guarded) {
-    const test = node.test;
-    guarded = test.type === 'CallExpression' && GUARD_METHODS.has(methodOf(test.callee));
-  }
-  return guarded;
+  // 삼항식은 어느 값을 검사했는지 따지지 않고, 검사 호출과 갈래의 방향만 본다
+  const ctx: GuardContext = { isSubject: () => true, isTrustedList: (list) => guard.isTrustedList(path, list) };
+  const leaf = (n: t.Node): Polarity | null => {
+    if (n.type !== 'CallExpression' && n.type !== 'OptionalCallExpression') return null;
+    return SHAPE_METHODS.has(propertyName(n.callee) ?? '') ? 'safe-if-true' : allowlistCallPolarity(n, ctx);
+  };
+  const polarity = conditionPolarity(node.test, leaf);
+  if (!polarity) return false;
+  return !guard.isTainted(path.get(polarity === 'safe-if-true' ? 'alternate' : 'consequent') as AnyPath);
 }
 
 /** 정수 변환·길이처럼 문자열 주입이 불가능한 값 (변수는 초기값·재할당까지 확인) */
