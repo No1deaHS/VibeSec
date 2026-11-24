@@ -8,7 +8,8 @@
  * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1)
  * + 바이브 코딩 스택: VS-CLIENT-SECRET (취약 6 + 안전 6), VS-OPEN-ACCESS (취약 7 + 안전 6)
  * + Next.js Route Handler 본문(await req.json()·formData()·text()) 을 입력으로 쓰는 SSRF·SQLI·PATH·NOSQL (취약 5 + 안전 5)
- *   = 227 케이스.
+ * + URL 검증처럼 보이지만 허용 목록이 아닌 검사(isString·isValidUrl·요청이 보낸 목록)와 고정 목록 검사 함수 (취약 3 + 안전 1)
+ *   = 231 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2400,6 +2401,70 @@ export async function POST(req: Request) {
     return Response.json({ error: '로그인 실패' }, { status: 401 });
   }
   return Response.json({ id: user._id });
+}`,
+  ),
+  // URL 검증처럼 보이지만 목적지를 제한하지 않는 검사: 형식만 보는 함수, 요청이 보낸 허용 목록
+  v(
+    'VS-SSRF',
+    8,
+    'app/api/proxy/route.ts',
+    `
+import { isString } from 'lodash';
+
+export async function POST(req: Request) {
+  const { url } = await req.json();
+  if (!isString(url)) return Response.json({ error: 'url 이 필요합니다' }, { status: 400 });
+  const res = await fetch(url);
+  return new Response(res.body);
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    9,
+    'app/api/jobs/callback/route.ts',
+    `
+const isValidUrl = (value: string) => {
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  if (!isValidUrl(body.callbackUrl)) return Response.json({ error: '잘못된 주소' }, { status: 400 });
+  await fetch(body.callbackUrl, { method: 'POST', body: JSON.stringify({ status: 'done' }) });
+  return Response.json({ ok: true });
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    10,
+    'app/api/import/route.ts',
+    `
+export async function POST(req: Request) {
+  const body = await req.json();
+  if (!body.allowlist.includes(body.url)) return Response.json({ error: '허용되지 않은 주소' }, { status: 403 });
+  const res = await fetch(body.url);
+  return Response.json(await res.json());
+}`,
+  ),
+  // 고정 목록을 쓰는 검사 함수 (이름에 allow 가 들어 있다)
+  s(
+    'VS-SSRF',
+    8,
+    'app/api/proxy/route.ts',
+    `
+const ALLOWED_HOSTS = ['api.github.com', 'api.stripe.com'];
+const isAllowedHost = (host: string) => ALLOWED_HOSTS.includes(host);
+
+export async function POST(req: Request) {
+  const { url } = await req.json();
+  const target = new URL(url);
+  if (!isAllowedHost(target.hostname)) return Response.json({ error: '허용되지 않은 호스트' }, { status: 400 });
+  return fetch(target);
 }`,
   ),
 ];
