@@ -6,7 +6,9 @@
  * + VS-NOSQL (취약 5 + 안전 6), 경로 검증 (취약 2 + 안전 3), 샌드박스 eval (취약 2 + 안전 2)
  * + DVNA 에서 드러난 유형: EJS 출력·서명 키 고정·mathjs.eval (취약 4 + 안전 3)
  * + VS-XXE (취약 5 + 안전 5), Handlebars·Pug·Nunjucks 원문 출력 (취약 3 + 안전 2), 상수식 eval (안전 1)
- * + 바이브 코딩 스택: VS-CLIENT-SECRET (취약 6 + 안전 6), VS-OPEN-ACCESS (취약 7 + 안전 6) = 217 케이스.
+ * + 바이브 코딩 스택: VS-CLIENT-SECRET (취약 6 + 안전 6), VS-OPEN-ACCESS (취약 7 + 안전 6)
+ * + Next.js Route Handler 본문(await req.json()·formData()·text()) 을 입력으로 쓰는 SSRF·SQLI·PATH·NOSQL (취약 5 + 안전 5)
+ *   = 227 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2246,5 +2248,158 @@ service cloud.firestore {
     `
 create table private.audit_log (id bigint primary key, event text);
 create policy "Service role manages audit" on private.audit_log for all to service_role using (true);`,
+  ),
+
+  // ── Next.js Route Handler 본문 (await req.json()·formData()·text()) ──
+  v(
+    'VS-SSRF',
+    6,
+    'app/api/webhooks/test/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  const res = await fetch(body.webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '연결 테스트' }),
+  });
+  return NextResponse.json({ status: res.status });
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    7,
+    'app/api/og-image/route.ts',
+    `
+import { type NextRequest, NextResponse } from 'next/server';
+
+export async function POST(request: NextRequest) {
+  const { imageUrl } = await request.json();
+  const image = await fetch(imageUrl);
+  return new NextResponse(image.body, { headers: { 'Content-Type': 'image/png' } });
+}`,
+  ),
+  v(
+    'VS-SQLI',
+    6,
+    'app/api/admin/query/route.ts',
+    `
+import { pool } from '@/lib/db';
+
+export async function POST(req: Request) {
+  const statement = await req.text();
+  const { rows } = await pool.query(statement);
+  return Response.json(rows);
+}`,
+  ),
+  v(
+    'VS-PATH',
+    8,
+    'app/api/files/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const name = form.get('name') as string;
+  const data = await readFile(path.join(process.cwd(), 'uploads', name));
+  return new Response(data);
+}`,
+  ),
+  v(
+    'VS-NOSQL',
+    6,
+    'app/api/login/route.ts',
+    `
+export async function POST(req: Request) {
+  const { email, password } = await req.json();
+  const user = await db.collection('users').findOne({ email, password });
+  if (!user) return Response.json({ error: '로그인 실패' }, { status: 401 });
+  return Response.json({ id: user._id });
+}`,
+  ),
+  // 허용 목록으로 호스트를 검증한 웹훅 주소
+  s(
+    'VS-SSRF',
+    6,
+    'app/api/webhooks/test/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+const ALLOWED_HOSTS = new Set(['hooks.slack.com', 'discord.com']);
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  const target = new URL(body.webhookUrl);
+  if (target.protocol !== 'https:' || !ALLOWED_HOSTS.has(target.hostname)) {
+    return NextResponse.json({ error: '허용되지 않은 주소입니다' }, { status: 400 });
+  }
+  const res = await fetch(target, { method: 'POST', body: JSON.stringify({ text: '연결 테스트' }) });
+  return NextResponse.json({ status: res.status });
+}`,
+  ),
+  // 서버가 직접 부른 외부 API 의 응답(res.json())은 사용자 입력이 아니다
+  s(
+    'VS-SSRF',
+    7,
+    'app/api/cron/revalidate/route.ts',
+    `
+export async function GET() {
+  const res = await fetch(\`\${process.env.CMS_URL}/api/settings\`);
+  const settings = await res.json();
+  await fetch(settings.revalidateUrl, { method: 'POST' });
+  return Response.json({ ok: true });
+}`,
+  ),
+  s(
+    'VS-SQLI',
+    6,
+    'app/api/search/route.ts',
+    `
+import { pool } from '@/lib/db';
+
+export async function POST(req: Request) {
+  const keyword = await req.text();
+  const { rows } = await pool.query('SELECT id, title FROM posts WHERE title ILIKE $1', [\`%\${keyword}%\`]);
+  return Response.json(rows);
+}`,
+  ),
+  s(
+    'VS-PATH',
+    9,
+    'app/api/files/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const PUBLIC_FILES = new Set(['terms.pdf', 'privacy.pdf']);
+
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const name = form.get('name') as string;
+  if (!PUBLIC_FILES.has(name)) return new Response('Not found', { status: 404 });
+  const data = await readFile(path.join(process.cwd(), 'public-files', name));
+  return new Response(data);
+}`,
+  ),
+  s(
+    'VS-NOSQL',
+    7,
+    'app/api/login/route.ts',
+    `
+export async function POST(req: Request) {
+  const { email, password } = await req.json();
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return Response.json({ error: '잘못된 요청' }, { status: 400 });
+  }
+  const user = await db.collection('users').findOne({ email });
+  if (!user || !(await verifyPassword(password, user.passwordHash))) {
+    return Response.json({ error: '로그인 실패' }, { status: 401 });
+  }
+  return Response.json({ id: user._id });
+}`,
   ),
 ];

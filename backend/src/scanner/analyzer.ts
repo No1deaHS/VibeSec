@@ -586,6 +586,85 @@ function typeGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
   return null;
 }
 
+// ── URL 검증 인식 (VS-SSRF) ───────────────────────────────
+
+/** 고정 출처 접두어. 끝의 / 가 없으면 'https://hooks.slack.com' 이 hooks.slack.com.evil.com 도 통과시킨다. */
+const FIXED_ORIGIN = /^https?:\/\/[^/?#\s]+[/?#]/i;
+const URL_PARTS = new Set(['hostname', 'host', 'origin', 'href']);
+
+/** 식이 가리키는 URL 값의 키 후보: body.url → ['body.url'], target.hostname → [..., 'target'], new URL(x).host → [..., x] */
+function urlKeys(node: t.Node | null | undefined): string[] {
+  const keys: string[] = [];
+  let current = unwrapNode(node);
+  for (let i = 0; i < 3 && current; i++) {
+    const chain = memberChain(current);
+    if (chain) keys.push(chain.join('.'));
+    if (
+      (current.type === 'MemberExpression' || current.type === 'OptionalMemberExpression') &&
+      URL_PARTS.has(propertyName(current) ?? '')
+    ) {
+      current = current.object;
+    } else if (
+      current.type === 'NewExpression' &&
+      current.callee.type === 'Identifier' &&
+      current.callee.name === 'URL'
+    ) {
+      current = current.arguments[0] ?? null;
+    } else break;
+  }
+  return keys;
+}
+
+/** 요청을 보내는 URL 식의 키: 식 자체, 문자열에 끼운 값, 변수의 초기값(const target = new URL(body.url) → body.url) */
+function targetUrlKeys(url: AnyPath): Set<string> {
+  const keys = new Set(urlKeys(url.node));
+  const segments = stringSegments(url);
+  for (const dynamic of segments ? dynamicPaths(segments) : []) for (const key of urlKeys(dynamic.node)) keys.add(key);
+  const node = unwrapNode(url.node);
+  if (node?.type === 'Identifier') {
+    const decl = url.scope.getBinding(node.name)?.path as AnyPath | undefined;
+    if (decl?.isVariableDeclarator())
+      for (const key of urlKeys((decl.node as t.VariableDeclarator).init)) keys.add(key);
+  }
+  return keys;
+}
+
+/**
+ * URL 검증 조건의 방향. 참일 때 안전: 허용 목록.has/includes(u.hostname), u.hostname === '고정 호스트',
+ * u.startsWith('https://고정 출처/'), isAllowed…(u). 같은 URL 값을 검사할 때만 인정하고,
+ * u.includes('slack.com') 처럼 우회되는 부분 문자열 검사는 검증으로 보지 않는다.
+ */
+function urlGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(urlGuardPolarity(node.argument, keys));
+  const isSubject = (n: t.Node | null | undefined) => urlKeys(n).some((key) => keys.has(key));
+  if (node.type === 'BinaryExpression' && ['===', '==', '!==', '!='].includes(node.operator)) {
+    const sides = [node.left, node.right];
+    if (!sides.some((n) => !!literalValue(n)) || !sides.some(isSubject)) return null;
+    return node.operator.startsWith('!') ? 'safe-if-false' : 'safe-if-true';
+  }
+  if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
+  const callee = node.callee;
+  const args = node.arguments as t.Node[];
+  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
+  if ((name === 'has' || name === 'includes') && args.some(isSubject)) return 'safe-if-true';
+  if (
+    name === 'startsWith' &&
+    (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') &&
+    isSubject(callee.object) &&
+    FIXED_ORIGIN.test(literalValue(args[0]) ?? '')
+  ) {
+    return 'safe-if-true';
+  }
+  if (name && /^(?:is|validate|check)[A-Z]/.test(name) && args.some(isSubject)) return 'safe-if-true';
+  return null;
+}
+
+/** 서버 요청 지점이 같은 URL 에 대한 if 문 검증(허용 목록 등)으로 보호되는지 */
+function isUrlGuarded(sink: AnyPath, url: AnyPath): boolean {
+  const keys = targetUrlKeys(url);
+  return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys));
+}
+
 /**
  * 사용 지점이 같은 함수 안의 if 문 검증으로 보호되는지.
  * - if (검증) { 사용 } / if (위험) { … } else { 사용 }
@@ -1088,7 +1167,7 @@ class FileAnalyzer {
 
     let url: AnyPath | null | undefined = args[urlIndex];
     if (url?.isObjectExpression()) url = objectPropPath(url, 'url') ?? objectPropPath(url, 'uri');
-    if (!url?.node || !this.tainted(url) || this.hasFixedOrigin(url)) return;
+    if (!url?.node || !this.tainted(url) || this.hasFixedOrigin(url) || isUrlGuarded(path, url)) return;
     this.add(
       'VS-SSRF',
       path.node,
