@@ -266,7 +266,12 @@ describe('Fetch API 요청 본문 출처 (Next.js Route Handler·SvelteKit·Hono
 
   it('SSRF: 같은 URL 을 허용 목록·고정 호스트·고정 출처로 검증하면 제외하고, 우회되는 검사는 계속 탐지한다', () => {
     const route = (check: string, url = 'body.url') =>
-      found(handler('  const body = await req.json();', `  ${check}`, `  await fetch(${url});`));
+      found(
+        [
+          "const ALLOWED = new Set(['hooks.slack.com']);",
+          handler('  const body = await req.json();', `  ${check}`, `  await fetch(${url});`),
+        ].join('\n'),
+      );
     expect(route('const t = new URL(body.url); if (!ALLOWED.has(t.hostname)) return;', 't')).toEqual([]);
     expect(route('if (!ALLOWED.has(new URL(body.url).hostname)) return;')).toEqual([]);
     expect(route("if (new URL(body.url).host !== 'api.example.com') throw new Error('host');")).toEqual([]);
@@ -282,6 +287,28 @@ describe('Fetch API 요청 본문 출처 (Next.js Route Handler·SvelteKit·Hono
       '  if (!ALLOWED.has(new URL(body.url).hostname)) return;',
     );
     expect(found(late)).toEqual(['VS-SSRF:HIGH']);
+  });
+
+  it('SSRF: 형식만 보는 검사 함수(isString·isValidUrl)나 요청이 보낸 목록은 허용 목록 검증이 아니다', () => {
+    const route = (check: string, prelude = '') =>
+      found(
+        [prelude, handler('  const body = await req.json();', `  ${check}`, '  await fetch(body.url);')].join('\n'),
+      );
+    expect(route('if (!isString(body.url)) return;')).toEqual(['VS-SSRF:HIGH']);
+    expect(route('if (!isValidUrl(body.url)) return;')).toEqual(['VS-SSRF:HIGH']);
+    expect(route('if (!checkUrl(body.url)) return;')).toEqual(['VS-SSRF:HIGH']);
+    // 목록이 요청 값이거나 요청 값으로 바뀌는 변수, includes 가 부분 문자열 검사가 되는 문자열 상수
+    expect(route('if (!body.allowlist.includes(body.url)) return;')).toEqual(['VS-SSRF:HIGH']);
+    const reassigned =
+      'let allowed = DEFAULT_HOSTS; allowed = body.hosts; if (!allowed.includes(new URL(body.url).hostname)) return;';
+    expect(route(reassigned)).toEqual(['VS-SSRF:HIGH']);
+    const host = "const HOST = 'hooks.slack.com';";
+    expect(route('if (!HOST.includes(new URL(body.url).hostname)) return;', host)).toEqual(['VS-SSRF:HIGH']);
+    // 이름에 allow·whitelist·trusted 가 든 검사 함수, 다른 모듈에서 가져온 고정 목록은 검증으로 본다
+    expect(route('if (!isAllowedHost(new URL(body.url).hostname)) return;')).toEqual([]);
+    expect(route('if (!isTrustedUrl(body.url)) return;')).toEqual([]);
+    const imported = "import { ALLOWED_HOSTS } from '@/config';";
+    expect(route('if (!ALLOWED_HOSTS.has(new URL(body.url).hostname)) return;', imported)).toEqual([]);
   });
 });
 

@@ -629,13 +629,20 @@ function targetUrlKeys(url: AnyPath): Set<string> {
   return keys;
 }
 
+/** 허용 목록으로 목적지를 제한한다고 볼 수 있는 검사 함수 이름 (isAllowedHost·checkWhitelist·isTrustedUrl) */
+const ALLOWLIST_NAME = /allow|whitelist|trusted/i;
+const DENYLIST_NAME = /disallow|not_?allow|untrusted/i;
+
 /**
- * URL 검증 조건의 방향. 참일 때 안전: 허용 목록.has/includes(u.hostname), u.hostname === '고정 호스트',
- * u.startsWith('https://고정 출처/'), isAllowed…(u). 같은 URL 값을 검사할 때만 인정하고,
- * u.includes('slack.com') 처럼 우회되는 부분 문자열 검사는 검증으로 보지 않는다.
+ * URL 검증 조건의 방향. 참일 때 안전: 고정 목록.has/includes(u.hostname), u.hostname === '고정 호스트',
+ * u.startsWith('https://고정 출처/'), isAllowedHost(u.hostname). 같은 URL 값을 검사할 때만 인정한다.
+ * 검증으로 보지 않는 것: u.includes('slack.com') 같은 부분 문자열 검사, isString·isValidUrl 처럼 형식만 보는 함수,
+ * body.allowlist.includes(u) 처럼 목록이 사용자 입력인 경우 (isTrustedList 가 판단).
  */
-function urlGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
-  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(urlGuardPolarity(node.argument, keys));
+function urlGuardPolarity(node: t.Node, keys: Set<string>, isTrustedList: (n: t.Node) => boolean): Polarity | null {
+  if (node.type === 'UnaryExpression' && node.operator === '!') {
+    return flip(urlGuardPolarity(node.argument, keys, isTrustedList));
+  }
   const isSubject = (n: t.Node | null | undefined) => urlKeys(n).some((key) => keys.has(key));
   if (node.type === 'BinaryExpression' && ['===', '==', '!==', '!='].includes(node.operator)) {
     const sides = [node.left, node.right];
@@ -646,23 +653,21 @@ function urlGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
   const callee = node.callee;
   const args = node.arguments as t.Node[];
   const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
-  if ((name === 'has' || name === 'includes') && args.some(isSubject)) return 'safe-if-true';
-  if (
-    name === 'startsWith' &&
-    (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') &&
-    isSubject(callee.object) &&
-    FIXED_ORIGIN.test(literalValue(args[0]) ?? '')
-  ) {
+  const member = callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee : null;
+  if ((name === 'has' || name === 'includes') && member && isTrustedList(member.object) && args.some(isSubject)) {
     return 'safe-if-true';
   }
-  if (name && /^(?:is|validate|check)[A-Z]/.test(name) && args.some(isSubject)) return 'safe-if-true';
+  if (name === 'startsWith' && member && isSubject(member.object) && FIXED_ORIGIN.test(literalValue(args[0]) ?? '')) {
+    return 'safe-if-true';
+  }
+  if (name && ALLOWLIST_NAME.test(name) && !DENYLIST_NAME.test(name) && args.some(isSubject)) return 'safe-if-true';
   return null;
 }
 
 /** 서버 요청 지점이 같은 URL 에 대한 if 문 검증(허용 목록 등)으로 보호되는지 */
-function isUrlGuarded(sink: AnyPath, url: AnyPath): boolean {
+function isUrlGuarded(sink: AnyPath, url: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
   const keys = targetUrlKeys(url);
-  return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys));
+  return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys, isTrustedList));
 }
 
 /**
@@ -1143,6 +1148,24 @@ class FileAnalyzer {
     }
   }
 
+  /**
+   * 허용 목록으로 인정할 수 있는 식별자인지: 선언했거나 가져온 배열·Set 등이고 사용자 입력이 섞이지 않은 값.
+   * body.allowlist 같은 멤버 식, 요청 값으로 만들거나 다시 대입한 변수,
+   * includes 가 부분 문자열 검사가 되는 문자열 상수, 선언을 찾을 수 없는 이름은 인정하지 않는다.
+   */
+  private isTrustedList(sink: AnyPath, node: t.Node): boolean {
+    const list = unwrapNode(node);
+    if (list?.type !== 'Identifier') return false;
+    const binding = sink.scope.getBinding(list.name);
+    if (!binding) return false;
+    if (binding.kind === 'module') return true; // import { ALLOWED_HOSTS } from '@/config'
+    const decl = binding.path as AnyPath;
+    const init = decl.isVariableDeclarator() ? (decl.node as t.VariableDeclarator).init : null;
+    if (init?.type === 'StringLiteral' || init?.type === 'TemplateLiteral') return false;
+    const reference = (binding.referencePaths as AnyPath[]).find((p) => p.node === list);
+    return !!reference && !this.tainted(reference);
+  }
+
   private hasFixedOrigin(path: AnyPath): boolean {
     const segments = stringSegments(path);
     if (!segments) return false;
@@ -1167,7 +1190,8 @@ class FileAnalyzer {
 
     let url: AnyPath | null | undefined = args[urlIndex];
     if (url?.isObjectExpression()) url = objectPropPath(url, 'url') ?? objectPropPath(url, 'uri');
-    if (!url?.node || !this.tainted(url) || this.hasFixedOrigin(url) || isUrlGuarded(path, url)) return;
+    if (!url?.node || !this.tainted(url) || this.hasFixedOrigin(url)) return;
+    if (isUrlGuarded(path, url, (n) => this.isTrustedList(path, n))) return;
     this.add(
       'VS-SSRF',
       path.node,
