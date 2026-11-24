@@ -9,7 +9,9 @@
  * + 바이브 코딩 스택: VS-CLIENT-SECRET (취약 6 + 안전 6), VS-OPEN-ACCESS (취약 7 + 안전 6)
  * + Next.js Route Handler 본문(await req.json()·formData()·text()) 을 입력으로 쓰는 SSRF·SQLI·PATH·NOSQL (취약 5 + 안전 5)
  * + URL 검증처럼 보이지만 허용 목록이 아닌 검사(isString·isValidUrl·요청이 보낸 목록)와 고정 목록 검사 함수 (취약 3 + 안전 1)
- *   = 231 케이스.
+ * + 같은 기준을 경로·리다이렉트에도: 형식만 보는 함수·요청이 보낸 목록, 함수 안에서 바뀌는 목록,
+ *   뜻이 반대인 이름(isDisallowedHost), NextResponse.redirect(url, 303)·new URL(값, req.url) (취약 7 + 안전 5)
+ *   = 243 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2465,6 +2467,186 @@ export async function POST(req: Request) {
   const target = new URL(url);
   if (!isAllowedHost(target.hostname)) return Response.json({ error: '허용되지 않은 호스트' }, { status: 400 });
   return fetch(target);
+}`,
+  ),
+
+  // ── 허용 목록 검증 기준 (경로·리다이렉트도 SSRF 와 같은 기준) ──
+  // 형식만 보는 검사 함수, 요청이 보낸 목록은 검증이 아니다
+  v(
+    'VS-PATH',
+    9,
+    'app/api/download/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const isValidFilename = (name: string) => typeof name === 'string' && name.length > 0 && name.length < 255;
+
+export async function POST(req: Request) {
+  const { name } = await req.json();
+  if (!isValidFilename(name)) return new Response('잘못된 파일 이름', { status: 400 });
+  return new Response(await readFile(path.join(process.cwd(), 'uploads', name)));
+}`,
+  ),
+  v(
+    'VS-PATH',
+    10,
+    'routes/export.js',
+    `
+router.post('/export', (req, res) => {
+  const { file, allowedFiles } = req.body;
+  if (!allowedFiles.includes(file)) return res.sendStatus(403);
+  res.sendFile(path.join(__dirname, 'exports', file));
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    8,
+    'routes/auth.js',
+    `
+const isValidUrl = (value) => /^https?:\\/\\//.test(value);
+
+router.get('/login/callback', (req, res) => {
+  const next = isValidUrl(req.query.next) ? req.query.next : '/';
+  res.redirect(next);
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    9,
+    'routes/sso.js',
+    `
+router.post('/sso/return', (req, res) => {
+  const { returnTo, allowedReturnUrls } = req.body;
+  const target = allowedReturnUrls.includes(returnTo) ? returnTo : '/';
+  res.redirect(target);
+});`,
+  ),
+  s(
+    'VS-PATH',
+    10,
+    'app/api/legal/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const DOCUMENTS = ['terms.pdf', 'privacy.pdf'];
+const isAllowedDocument = (name: string) => DOCUMENTS.includes(name);
+
+export async function POST(req: Request) {
+  const { name } = await req.json();
+  if (!isAllowedDocument(name)) return new Response('Not found', { status: 404 });
+  return new Response(await readFile(path.join(process.cwd(), 'legal', name)));
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    8,
+    'routes/login.js',
+    `
+const ALLOWED_RETURN_PATHS = ['/dashboard', '/settings', '/billing'];
+const isAllowedReturnPath = (value) => ALLOWED_RETURN_PATHS.includes(value);
+
+router.get('/login/done', (req, res) => {
+  const target = isAllowedReturnPath(req.query.returnTo) ? req.query.returnTo : '/dashboard';
+  res.redirect(target);
+});`,
+  ),
+  // 고정 목록이라도 요청을 처리하는 함수 안에서 값을 더하면 검증이 아니다 (모듈 수준의 설정값 추가는 허용)
+  v(
+    'VS-SSRF',
+    11,
+    'app/api/webhooks/test/route.ts',
+    `
+const ALLOWED_HOSTS = new Set(['hooks.slack.com', 'discord.com']);
+
+export async function POST(req: Request) {
+  const { webhookUrl, extraHost } = await req.json();
+  if (extraHost) ALLOWED_HOSTS.add(extraHost);
+  const target = new URL(webhookUrl);
+  if (!ALLOWED_HOSTS.has(target.hostname)) return Response.json({ error: '허용되지 않은 호스트' }, { status: 400 });
+  await fetch(target, { method: 'POST' });
+  return Response.json({ ok: true });
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    9,
+    'app/api/webhooks/test/route.ts',
+    `
+const ALLOWED_HOSTS = new Set(['hooks.slack.com']);
+if (process.env.EXTRA_WEBHOOK_HOST) ALLOWED_HOSTS.add(process.env.EXTRA_WEBHOOK_HOST);
+
+export async function POST(req: Request) {
+  const { webhookUrl } = await req.json();
+  const target = new URL(webhookUrl);
+  if (!ALLOWED_HOSTS.has(target.hostname)) return Response.json({ error: '허용되지 않은 호스트' }, { status: 400 });
+  await fetch(target, { method: 'POST' });
+  return Response.json({ ok: true });
+}`,
+  ),
+  // 뜻이 반대인 이름(isDisallowedHost)은 참이면 위험: 참일 때 돌아가야 검증이다
+  v(
+    'VS-SSRF',
+    12,
+    'app/api/fetch-preview/route.ts',
+    `
+import { isDisallowedHost } from '@/lib/net';
+
+export async function POST(req: Request) {
+  const { url } = await req.json();
+  const target = new URL(url);
+  if (isDisallowedHost(target.hostname)) console.warn('내부망 주소 요청:', target.hostname);
+  const res = await fetch(target);
+  return new Response(res.body);
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    10,
+    'app/api/fetch-preview/route.ts',
+    `
+import { isDisallowedHost } from '@/lib/net';
+
+export async function POST(req: Request) {
+  const { url } = await req.json();
+  const target = new URL(url);
+  if (target.protocol !== 'https:' || isDisallowedHost(target.hostname)) {
+    return Response.json({ error: '허용되지 않은 주소' }, { status: 400 });
+  }
+  const res = await fetch(target);
+  return new Response(res.body);
+}`,
+  ),
+  // NextResponse.redirect(url, 303) 의 목적지는 첫 인자, new URL(값, req.url) 은 값이 같은 사이트 경로인지로 판단
+  v(
+    'VS-REDIRECT',
+    10,
+    'app/api/auth/login/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+export async function POST(req: Request) {
+  const form = await req.formData();
+  // … 로그인 처리 …
+  const next = String(form.get('next') ?? '/');
+  return NextResponse.redirect(new URL(next, req.url), 303);
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    9,
+    'app/api/auth/login/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+const RETURN_PATHS = ['/dashboard', '/settings'];
+
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const next = String(form.get('next') ?? '');
+  const target = RETURN_PATHS.includes(next) ? next : '/dashboard';
+  return NextResponse.redirect(new URL(target, req.url), 303);
 }`,
   ),
 ];

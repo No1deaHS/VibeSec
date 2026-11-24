@@ -312,6 +312,120 @@ describe('Fetch API 요청 본문 출처 (Next.js Route Handler·SvelteKit·Hono
   });
 });
 
+describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', () => {
+  const rules = (code: string) => [
+    ...new Set(analyzeSource('a.ts', code, 'typescript').findings.map((f) => f.ruleCode)),
+  ];
+  const route = (...lines: string[]) => ['export async function POST(req: Request) {', ...lines, '}'].join('\n');
+  const readFile = (check: string, prelude = '') =>
+    rules(
+      [
+        "import fs from 'fs';",
+        prelude,
+        route('  const { name } = await req.json();', `  ${check}`, "  fs.readFileSync('/data/' + name);"),
+      ].join('\n'),
+    );
+  const redirect = (expr: string, prelude = '') =>
+    rules(
+      [prelude, "app.get('/go', (req, res) => {", `  const next = ${expr};`, '  res.redirect(next);', '});'].join('\n'),
+    );
+  const fetchUrl = (check: string, prelude = '') =>
+    rules(
+      [
+        prelude,
+        route('  const body = await req.json();', '  const u = new URL(body.url);', `  ${check}`, '  await fetch(u);'),
+      ].join('\n'),
+    );
+  const FILES = "const ALLOWED_FILES = ['terms.pdf'];";
+  const PATHS = "const ALLOWED = ['/home', '/settings'];";
+  const HOSTS = "const ALLOWED_HOSTS = new Set(['api.github.com']);";
+
+  it('경로·리다이렉트도 허용 목록 이름의 함수와 고정 const 목록만 검증으로 본다', () => {
+    expect(readFile('if (!isValidFilename(name)) return;')).toEqual(['VS-PATH']);
+    expect(readFile("let files = ['terms.pdf']; if (!files.includes(name)) return;")).toEqual(['VS-PATH']);
+    expect(readFile('if (!isAllowedFile(name)) return;')).toEqual([]);
+    expect(readFile('if (!ALLOWED_FILES.includes(name)) return;', FILES)).toEqual([]);
+    expect(redirect("isValidUrl(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
+    expect(redirect("req.body.allowed.includes(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
+    expect(redirect("isAllowedRedirect(req.query.next) ? req.query.next : '/'")).toEqual([]);
+    expect(redirect("['/home', '/me'].includes(req.query.next) ? req.query.next : '/'")).toEqual([]);
+  });
+
+  it('조건식은 검증 방향과 반대 갈래를 본다: 검증이 참일 때 입력을 쓰고, 다른 갈래는 입력이 아니어야 한다', () => {
+    expect(redirect("ALLOWED.includes(req.query.next) ? req.query.next : '/'", PATHS)).toEqual([]);
+    expect(redirect("ALLOWED.includes(req.query.next) ? '/' : req.query.next", PATHS)).toEqual(['VS-REDIRECT']);
+    expect(redirect('ALLOWED.includes(req.query.next) ? req.query.next : req.query.back', PATHS)).toEqual([
+      'VS-REDIRECT',
+    ]);
+  });
+
+  it('고정 목록이라도 요청을 처리하는 함수 안에서 바꾸면(push·add·set·splice·대입) 검증이 아니다', () => {
+    const add = 'ALLOWED_HOSTS.add(body.host); if (!ALLOWED_HOSTS.has(u.hostname)) return;';
+    expect(fetchUrl(add, HOSTS)).toEqual(['VS-SSRF']);
+    const callback = 'body.extra.forEach((h) => ALLOWED_HOSTS.add(h)); if (!ALLOWED_HOSTS.has(u.hostname)) return;';
+    expect(fetchUrl(callback, HOSTS)).toEqual(['VS-SSRF']);
+    expect(readFile('ALLOWED_FILES.push(name); if (!ALLOWED_FILES.includes(name)) return;', FILES)).toEqual([
+      'VS-PATH',
+    ]);
+    expect(readFile('ALLOWED_FILES[0] = name; if (!ALLOWED_FILES.includes(name)) return;', FILES)).toEqual(['VS-PATH']);
+    expect(fetchUrl('const LIST = new Set(body.hosts); if (!LIST.has(u.hostname)) return;')).toEqual(['VS-SSRF']);
+    // 모듈을 불러올 때 설정값으로 한 번 채우는 것은 요청과 상관없다
+    const configured = `${HOSTS}\nALLOWED_HOSTS.add(process.env.EXTRA_HOST);`;
+    expect(fetchUrl('if (!ALLOWED_HOSTS.has(u.hostname)) return;', configured)).toEqual([]);
+  });
+
+  it('뜻이 반대인 이름(isDisallowedHost)은 참이면 위험한 방향의 검증으로 본다', () => {
+    expect(fetchUrl('if (isDisallowedHost(u.hostname)) return;')).toEqual([]);
+    expect(fetchUrl("if (isDisallowedHost(u.hostname)) console.warn('차단 대상');")).toEqual(['VS-SSRF']);
+    expect(fetchUrl('if (!isDisallowedHost(u.hostname)) return;')).toEqual(['VS-SSRF']);
+    expect(readFile('if (isNotAllowedPath(name)) return;')).toEqual([]);
+    expect(redirect("isDisallowedRedirect(req.query.next) ? '/' : req.query.next")).toEqual([]);
+  });
+
+  it('리다이렉트 목적지: 상태 코드가 앞이면 마지막 인자, 아니면 첫 인자. new URL(값, req.url) 은 값으로 판단한다', () => {
+    const next = (...lines: string[]) => rules(`import { NextResponse } from 'next/server';\n${route(...lines)}`);
+    expect(
+      next('  const { next } = await req.json();', '  return NextResponse.redirect(new URL(next, req.url), 303);'),
+    ).toEqual(['VS-REDIRECT']);
+    expect(
+      next(
+        '  const { next } = await req.json();',
+        '  const dest = new URL(next, req.url);',
+        '  return NextResponse.redirect(dest, 303);',
+      ),
+    ).toEqual(['VS-REDIRECT']);
+    const guarded = "  const target = ALLOWED.includes(next) ? next : '/home';";
+    expect(
+      rules(
+        [
+          PATHS,
+          `import { NextResponse } from 'next/server';`,
+          route(
+            '  const { next } = await req.json();',
+            guarded,
+            '  return NextResponse.redirect(new URL(target, req.url), 303);',
+          ),
+        ].join('\n'),
+      ),
+    ).toEqual([]);
+    // 기준 URL 이 요청 값이면 같은 사이트가 아니다
+    expect(
+      rules(
+        [
+          PATHS,
+          route(
+            '  const { next, base } = await req.json();',
+            guarded,
+            '  return NextResponse.redirect(new URL(target, base));',
+          ),
+        ].join('\n'),
+      ),
+    ).toEqual(['VS-REDIRECT']);
+    expect(rules("app.get('/a', (req, res) => res.redirect(301, req.query.url));")).toEqual(['VS-REDIRECT']);
+    expect(rules("router.get('/a', (ctx) => ctx.redirect(ctx.query.next, '/'));")).toEqual(['VS-REDIRECT']);
+  });
+});
+
 describe('시크릿 마스킹', () => {
   it('비밀번호 리터럴과 토큰 값을 가린다', () => {
     const token = ['sk', '_live_', 'Q'.repeat(24)].join('');

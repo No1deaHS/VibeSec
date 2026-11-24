@@ -18,13 +18,17 @@ import {
 } from './secrets.js';
 import {
   type AnyPath,
+  allowlistCallPolarity,
+  type ConditionalGuard,
   dynamicPaths,
+  flip,
   isGuardedConditional,
   isNumericSafe,
   isSanitizerCall,
   isStaticValue,
   leadingStatic,
   memberChain,
+  type Polarity,
   propertyName,
   requestChain,
   rootName,
@@ -479,9 +483,6 @@ function contextObject(path: AnyPath | undefined, depth = 0): AnyPath | null {
 
 // ── 경로 검증 인식 (VS-PATH) ─────────────────────────────
 
-type Polarity = 'safe-if-true' | 'safe-if-false';
-const flip = (p: Polarity | null): Polarity | null =>
-  p === 'safe-if-true' ? 'safe-if-false' : p === 'safe-if-false' ? 'safe-if-true' : null;
 const TRAVERSAL_MARKERS = new Set(['..', '../', '..\\', '/', '\\']);
 const PATH_NORMALIZERS = new Set(['resolve', 'normalize', 'join', 'realpath', 'realpathSync']);
 
@@ -529,12 +530,17 @@ function isNormalizedPath(node: t.Node, scope: AnyPath['scope']): boolean {
 }
 
 /**
- * 경로 검증 조건의 방향. 참일 때 안전: 정규화 경로의 startsWith(기준 폴더), 허용 목록 includes/has, isSafe…(x).
- * 거짓일 때 안전: x.includes('..' | '/'), /\.\./.test(x).
+ * 경로 검증 조건의 방향. 참일 때 안전: 정규화 경로의 startsWith(기준 폴더), 고정 목록 includes/has, isAllowedFile(x).
+ * 거짓일 때 안전: x.includes('..' | '/'), /\.\./.test(x), isDisallowedPath(x). 목록·이름 기준은 allowlistCallPolarity.
  */
-function pathGuardPolarity(node: t.Node, names: Set<string>, scope: AnyPath['scope']): Polarity | null {
+function pathGuardPolarity(
+  node: t.Node,
+  names: Set<string>,
+  scope: AnyPath['scope'],
+  isTrustedList: (n: t.Node) => boolean,
+): Polarity | null {
   if (node.type === 'UnaryExpression' && node.operator === '!')
-    return flip(pathGuardPolarity(node.argument, names, scope));
+    return flip(pathGuardPolarity(node.argument, names, scope, isTrustedList));
   if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
   const isSubject = (n: t.Node | null | undefined) => n?.type === 'Identifier' && names.has(n.name);
   const args = node.arguments as t.Node[];
@@ -546,7 +552,6 @@ function pathGuardPolarity(node: t.Node, names: Set<string>, scope: AnyPath['sco
     if (method === 'includes' && isSubject(object) && TRAVERSAL_MARKERS.has(literalValue(args[0]) ?? '')) {
       return 'safe-if-false';
     }
-    if ((method === 'includes' || method === 'has') && args.some(isSubject)) return 'safe-if-true';
     if (
       method === 'test' &&
       object.type === 'RegExpLiteral' &&
@@ -556,15 +561,13 @@ function pathGuardPolarity(node: t.Node, names: Set<string>, scope: AnyPath['sco
       return 'safe-if-false';
     }
   }
-  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
-  if (name && /^(?:is|validate|check)[A-Z]/.test(name) && args.some(isSubject)) return 'safe-if-true';
-  return null;
+  return allowlistCallPolarity(node, { isSubject, isTrustedList });
 }
 
 /** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
-function isPathGuarded(sink: AnyPath, target: AnyPath): boolean {
+function isPathGuarded(sink: AnyPath, target: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
   const names = referencedNames(target);
-  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope));
+  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope, isTrustedList));
 }
 
 /** typeof x === 'string' 처럼 값이 원시 타입임을 확인하는 조건의 방향 (NoSQL 연산자 객체 차단) */
@@ -629,15 +632,12 @@ function targetUrlKeys(url: AnyPath): Set<string> {
   return keys;
 }
 
-/** 허용 목록으로 목적지를 제한한다고 볼 수 있는 검사 함수 이름 (isAllowedHost·checkWhitelist·isTrustedUrl) */
-const ALLOWLIST_NAME = /allow|whitelist|trusted/i;
-const DENYLIST_NAME = /disallow|not_?allow|untrusted/i;
-
 /**
- * URL 검증 조건의 방향. 참일 때 안전: 고정 목록.has/includes(u.hostname), u.hostname === '고정 호스트',
- * u.startsWith('https://고정 출처/'), isAllowedHost(u.hostname). 같은 URL 값을 검사할 때만 인정한다.
+ * URL 검증 조건의 방향. 참일 때 안전: u.hostname === '고정 호스트', u.startsWith('https://고정 출처/'),
+ * 고정 목록.has/includes(u.hostname)·isAllowedHost(u.hostname). 거짓일 때 안전: isDisallowedHost(u.hostname).
+ * 같은 URL 값을 검사할 때만 인정한다. 목록·이름 기준은 allowlistCallPolarity 를 경로 검증과 함께 쓴다.
  * 검증으로 보지 않는 것: u.includes('slack.com') 같은 부분 문자열 검사, isString·isValidUrl 처럼 형식만 보는 함수,
- * body.allowlist.includes(u) 처럼 목록이 사용자 입력인 경우 (isTrustedList 가 판단).
+ * body.allowlist.includes(u) 처럼 목록이 사용자 입력이거나 이 함수 안에서 바뀌는 경우 (isTrustedList 가 판단).
  */
 function urlGuardPolarity(node: t.Node, keys: Set<string>, isTrustedList: (n: t.Node) => boolean): Polarity | null {
   if (node.type === 'UnaryExpression' && node.operator === '!') {
@@ -652,22 +652,74 @@ function urlGuardPolarity(node: t.Node, keys: Set<string>, isTrustedList: (n: t.
   if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
   const callee = node.callee;
   const args = node.arguments as t.Node[];
-  const name = callee.type === 'Identifier' ? callee.name : propertyName(callee);
   const member = callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee : null;
-  if ((name === 'has' || name === 'includes') && member && isTrustedList(member.object) && args.some(isSubject)) {
-    return 'safe-if-true';
-  }
-  if (name === 'startsWith' && member && isSubject(member.object) && FIXED_ORIGIN.test(literalValue(args[0]) ?? '')) {
-    return 'safe-if-true';
-  }
-  if (name && ALLOWLIST_NAME.test(name) && !DENYLIST_NAME.test(name) && args.some(isSubject)) return 'safe-if-true';
-  return null;
+  const fixedOrigin = FIXED_ORIGIN.test(literalValue(args[0]) ?? '');
+  if (propertyName(callee) === 'startsWith' && member && isSubject(member.object) && fixedOrigin) return 'safe-if-true';
+  return allowlistCallPolarity(node, { isSubject, isTrustedList });
 }
 
 /** 서버 요청 지점이 같은 URL 에 대한 if 문 검증(허용 목록 등)으로 보호되는지 */
 function isUrlGuarded(sink: AnyPath, url: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
   const keys = targetUrlKeys(url);
   return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys, isTrustedList));
+}
+
+// ── 고정 목록 판단 (경로·URL·리다이렉트 검증 공통) ──────────────
+
+/** 목록을 바꾸는 메서드: 고정 목록이라도 검사하는 함수 안에서 값을 더하면 허용 목록으로 보지 않는다 */
+const LIST_MUTATORS = new Set(['push', 'unshift', 'splice', 'add', 'set', 'fill', 'copyWithin']);
+
+type Binding = NonNullable<ReturnType<AnyPath['scope']['getBinding']>>;
+
+/** fn 함수 안(안쪽 콜백 포함)에서 목록을 바꾸는지: LIST.push(x)·LIST.add(x)·LIST.set(k, v)·LIST[i] = x */
+function mutatedWithin(binding: Binding, fn: t.Node | null): boolean {
+  return (binding.referencePaths as AnyPath[]).some((ref) => {
+    if (fn && !ref.findParent((p: AnyPath) => p.node === fn)) return false;
+    const member = ref.parentPath as AnyPath | null;
+    if (!member || !(member.isMemberExpression() || member.isOptionalMemberExpression())) return false;
+    if ((member.node as t.MemberExpression).object !== ref.node) return false;
+    const user = member.parentPath as AnyPath | null;
+    if (user?.isCallExpression() || user?.isOptionalCallExpression()) {
+      const called = (user.node as t.CallExpression).callee === member.node;
+      return called && LIST_MUTATORS.has(propertyName(member.node) ?? '');
+    }
+    return !!user?.isAssignmentExpression() && (user.node as t.AssignmentExpression).left === member.node;
+  });
+}
+
+/** ['a', 'b'] 나 new Set(['a', 'b']) 처럼 원소가 모두 리터럴인 목록 */
+function isLiteralList(node: t.Node | null | undefined): boolean {
+  if (node?.type === 'NewExpression') {
+    if (node.callee.type !== 'Identifier' || (node.callee.name !== 'Set' && node.callee.name !== 'Map')) return false;
+    return node.arguments.length === 0 || isLiteralList(node.arguments[0]);
+  }
+  if (node?.type !== 'ArrayExpression') return false;
+  return node.elements.every(
+    (e) => !!e && (e.type === 'NumericLiteral' || literalValue(e) !== null || isLiteralList(e)),
+  );
+}
+
+/**
+ * new URL(경로, req.url) 의 경로 인자. 기준이 요청 자신의 주소(req.url·request.nextUrl)나 고정값이면
+ * 목적지의 출처는 첫 인자가 정하므로 그 값만 검사하면 된다. 변수는 초기값까지 따라간다.
+ */
+function sameOriginUrlInput(path: AnyPath, depth = 0): AnyPath | null {
+  let current = path;
+  while (current.isTSAsExpression() || current.isTSNonNullExpression() || current.isParenthesizedExpression()) {
+    current = current.get('expression') as AnyPath;
+  }
+  if (current.isIdentifier()) {
+    const decl = current.scope.getBinding(current.node.name)?.path as AnyPath | undefined;
+    const init = decl?.isVariableDeclarator() ? (decl.get('init') as AnyPath) : null;
+    return init?.node && depth < 2 ? sameOriginUrlInput(init, depth + 1) : null;
+  }
+  const node = current.node as t.Node;
+  if (node.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL') return null;
+  const [input, base] = current.get('arguments') as AnyPath[];
+  if (!input?.node || !base?.node) return null;
+  const chain = memberChain(base.node);
+  const requestUrl = ['req', 'request'].includes(chain?.[0] ?? '') && ['url', 'nextUrl'].includes(chain?.[1] ?? '');
+  return requestUrl || isStaticValue(base) ? input : null;
 }
 
 /**
@@ -1121,12 +1173,12 @@ class FileAnalyzer {
 
   /** 사용자 입력이 섞인 경로이고, 허용 목록 조건식이나 감싼 if 문의 경로 검증으로 보호되지 않았는지 */
   private unguardedPath(sink: AnyPath, target: AnyPath): boolean {
-    if (!this.tainted(target) || isPathGuarded(sink, target)) return false;
+    if (!this.tainted(target) || isPathGuarded(sink, target, (n) => this.isTrustedList(sink, n))) return false;
     // `${id}.${ext}` 에서 입력 부분(ext)이 모두 `list.includes(v) ? v : 'jpg'` 처럼 검증된 값이면 안전
-    if (isGuardedConditional(target)) return false;
+    if (isGuardedConditional(target, this.guards)) return false;
     const segments = stringSegments(target);
     const tainted = segments ? dynamicPaths(segments).filter((p) => this.tainted(p)) : [];
-    return !(tainted.length > 0 && tainted.every((p) => isGuardedConditional(p)));
+    return !(tainted.length > 0 && tainted.every((p) => isGuardedConditional(p, this.guards)));
   }
 
   // VS-PATH
@@ -1149,22 +1201,45 @@ class FileAnalyzer {
   }
 
   /**
-   * 허용 목록으로 인정할 수 있는 식별자인지: 선언했거나 가져온 배열·Set 등이고 사용자 입력이 섞이지 않은 값.
-   * body.allowlist 같은 멤버 식, 요청 값으로 만들거나 다시 대입한 변수,
-   * includes 가 부분 문자열 검사가 되는 문자열 상수, 선언을 찾을 수 없는 이름은 인정하지 않는다.
+   * 허용 목록으로 인정할 고정 목록인지: ['a', 'b']·new Set(['a']) 리터럴, 또는 const 로 선언했거나 가져온 목록 중
+   * 초기값에 사용자 입력이 섞이지 않고, 검사하는 함수 안에서 push·add·set·splice 등으로 바뀌지 않는 것.
+   * body.allowlist 같은 멤버 식, let·var·매개변수, includes 가 부분 문자열 검사가 되는 문자열 상수는 인정하지 않는다.
    */
-  private isTrustedList(sink: AnyPath, node: t.Node): boolean {
+  private isTrustedList(at: AnyPath, node: t.Node): boolean {
     const list = unwrapNode(node);
+    if (list?.type === 'ArrayExpression' || list?.type === 'NewExpression') return isLiteralList(list);
     if (list?.type !== 'Identifier') return false;
-    const binding = sink.scope.getBinding(list.name);
-    if (!binding) return false;
+    const binding = at.scope.getBinding(list.name);
+    if (!binding || (binding.kind !== 'const' && binding.kind !== 'module')) return false;
+    if (mutatedWithin(binding, at.getFunctionParent()?.node ?? null)) return false;
     if (binding.kind === 'module') return true; // import { ALLOWED_HOSTS } from '@/config'
-    const decl = binding.path as AnyPath;
-    const init = decl.isVariableDeclarator() ? (decl.node as t.VariableDeclarator).init : null;
-    if (init?.type === 'StringLiteral' || init?.type === 'TemplateLiteral') return false;
-    const reference = (binding.referencePaths as AnyPath[]).find((p) => p.node === list);
-    return !!reference && !this.tainted(reference);
+    const init = (binding.path as AnyPath).get('init') as AnyPath | undefined;
+    if (!init?.node || init.isStringLiteral() || init.isTemplateLiteral()) return false;
+    return !this.containsTainted(init);
   }
+
+  /** 식 안 어디에든 사용자 입력이 있는지 (new Set(body.hosts)·body.hosts.filter(Boolean) 처럼 추적이 끊기는 가공 안쪽까지) */
+  private containsTainted(path: AnyPath): boolean {
+    if (this.tainted(path)) return true;
+    let found = false;
+    path.traverse({
+      enter: (inner: AnyPath) => {
+        if (found || inner.isFunction()) return inner.skip();
+        if (!inner.isExpression() || (inner.isIdentifier() && !inner.isReferencedIdentifier())) return;
+        if (this.tainted(inner)) {
+          found = true;
+          inner.stop();
+        }
+      },
+    });
+    return found;
+  }
+
+  /** 조건식 검증(isGuardedConditional)에 넘기는 기준: 고정 목록·오염 여부는 이 파일의 오염 추적으로 판단한다 */
+  private readonly guards: ConditionalGuard = {
+    isTrustedList: (at, node) => this.isTrustedList(at, node),
+    isTainted: (path) => this.tainted(path),
+  };
 
   private hasFixedOrigin(path: AnyPath): boolean {
     const segments = stringSegments(path);
@@ -1457,7 +1532,7 @@ class FileAnalyzer {
    * location.href 처럼 현재 페이지 주소 전체면 안전하다.
    */
   private isScriptableUrl(path: AnyPath): boolean {
-    if (!this.tainted(path) || isCurrentPageUrl(path.node) || isGuardedConditional(path)) return false;
+    if (!this.tainted(path) || isCurrentPageUrl(path.node) || isGuardedConditional(path, this.guards)) return false;
     const segments = stringSegments(path);
     if (!segments) return true;
     const prefix = leadingStatic(segments).trimStart();
@@ -1466,7 +1541,10 @@ class FileAnalyzer {
 
   /** '/users/1' 처럼 고정된 같은 사이트 경로로 시작하거나 검증 조건으로 감싼 값인지 (//evil.com 제외) */
   private isSafeRelativePath(path: AnyPath): boolean {
-    if (isGuardedConditional(path)) return true;
+    // new URL(next, req.url): 기준이 요청 자신의 주소면 첫 인자(next)가 같은 사이트 경로인지만 보면 된다
+    const relative = sameOriginUrlInput(path);
+    if (relative) return this.isSafeRelativePath(relative);
+    if (isGuardedConditional(path, this.guards)) return true;
     const segments = stringSegments(path);
     if (!segments) return false;
     const prefix = leadingStatic(segments);
@@ -1481,7 +1559,8 @@ class FileAnalyzer {
       root &&
       (RESPONSE_OBJECTS.has(root) || root === 'ctx' || root === 'NextResponse' || root === 'h')
     ) {
-      const target = args[args.length - 1];
+      // res.redirect(301, url) 은 상태 코드 뒤가, NextResponse.redirect(url, 303)·reply.redirect(url, 301) 은 첫 인자가 목적지
+      const target = args.length > 1 && isNumericSafe(args[0] as AnyPath) ? args[args.length - 1] : args[0];
       if (target?.node && this.tainted(target) && !this.isSafeRelativePath(target)) {
         this.add('VS-REDIRECT', path.node, 'HIGH', '검증하지 않은 사용자 입력 URL 로 리다이렉트합니다.');
       }
