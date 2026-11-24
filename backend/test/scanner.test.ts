@@ -197,6 +197,94 @@ describe('바이브 코딩 스택 (VS-CLIENT-SECRET·VS-OPEN-ACCESS)', () => {
   });
 });
 
+describe('Fetch API 요청 본문 출처 (Next.js Route Handler·SvelteKit·Hono)', () => {
+  const found = (code: string, path = 'app/api/x/route.ts') =>
+    analyzeSource(path, code, 'typescript').findings.map((f) => `${f.ruleCode}:${f.confidence}`);
+  const handler = (...lines: string[]) => ['export async function POST(req: Request) {', ...lines, '}'].join('\n');
+
+  it('await 한 json()·formData()·text() 값과 그 값을 구조 분해한 변수를 사용자 입력으로 본다', () => {
+    expect(found(handler('  const body = await req.json();', '  await fetch(body.webhookUrl);'))).toEqual([
+      'VS-SSRF:HIGH',
+    ]);
+    expect(found(handler('  const { url } = await req.json();', '  await fetch(url);'))).toEqual(['VS-SSRF:HIGH']);
+    const sql = handler(
+      '  const form = await req.formData();',
+      `  await db.query("SELECT * FROM t WHERE name = '" + form.get('name') + "'");`,
+    );
+    expect(found(sql)).toEqual(['VS-SQLI:HIGH']);
+    const file = handler('  const name = await req.text();', "  fs.readFileSync('/data/' + name);");
+    expect(found(`import fs from 'fs';\n${file}`)).toEqual(['VS-PATH:HIGH']);
+  });
+
+  it('타입이 …Request 인 매개변수, SvelteKit event.request·Hono c.req 의 본문도 출처다', () => {
+    const typed = [
+      'export async function POST(r: NextRequest) {',
+      '  const { url } = await r.json();',
+      '  return fetch(url);',
+      '}',
+    ];
+    expect(found(typed.join('\n'))).toEqual(['VS-SSRF:HIGH']);
+    const svelte = [
+      'export const actions = {',
+      '  default: async (event) => {',
+      '    const data = await event.request.formData();',
+      "    await fetch(String(data.get('url')));",
+      '  },',
+      '};',
+    ];
+    expect(found(svelte.join('\n'), 'src/routes/+page.server.ts')).toEqual(['VS-SSRF:HIGH']);
+    const hono = [
+      "app.post('/hook', async (c) => {",
+      '  const { url } = await c.req.json();',
+      '  await fetch(url);',
+      '});',
+    ];
+    expect(found(hono.join('\n'), 'src/index.ts')).toEqual(['VS-SSRF:HIGH']);
+  });
+
+  it('서버가 부른 fetch 의 응답(res.json())은 요청 본문이 아니다', () => {
+    const cron = [
+      'export async function GET() {',
+      "  const res = await fetch(process.env.CMS_URL + '/settings');",
+      '  const settings = await res.json();',
+      '  return fetch(settings.revalidateUrl);',
+      '}',
+    ];
+    expect(found(cron.join('\n'))).toEqual([]);
+  });
+
+  it('NoSQL 연산자 주입: json() 본문은 객체가 올 수 있고, formData() 값은 항상 문자열이다', () => {
+    const json = handler('  const { email } = await req.json();', "  await db.collection('users').findOne({ email });");
+    expect(found(json)).toEqual(['VS-NOSQL:HIGH']);
+    const form = handler(
+      '  const form = await req.formData();',
+      "  const email = form.get('email');",
+      "  await db.collection('users').findOne({ email });",
+    );
+    expect(found(form)).toEqual([]);
+  });
+
+  it('SSRF: 같은 URL 을 허용 목록·고정 호스트·고정 출처로 검증하면 제외하고, 우회되는 검사는 계속 탐지한다', () => {
+    const route = (check: string, url = 'body.url') =>
+      found(handler('  const body = await req.json();', `  ${check}`, `  await fetch(${url});`));
+    expect(route('const t = new URL(body.url); if (!ALLOWED.has(t.hostname)) return;', 't')).toEqual([]);
+    expect(route('if (!ALLOWED.has(new URL(body.url).hostname)) return;')).toEqual([]);
+    expect(route("if (new URL(body.url).host !== 'api.example.com') throw new Error('host');")).toEqual([]);
+    expect(route("if (!body.url.startsWith('https://hooks.slack.com/')) return;")).toEqual([]);
+    // 부분 문자열·끝의 / 가 없는 접두어는 evil-slack.com·hooks.slack.com.evil.com 으로 우회된다
+    expect(route("if (!body.url.includes('slack.com')) return;")).toEqual(['VS-SSRF:HIGH']);
+    expect(route("if (!body.url.startsWith('https://hooks.slack.com')) return;")).toEqual(['VS-SSRF:HIGH']);
+    // 다른 값을 검사했거나 요청을 보낸 뒤에 검사함
+    expect(route('if (!ALLOWED.has(body.name)) return;')).toEqual(['VS-SSRF:HIGH']);
+    const late = handler(
+      '  const body = await req.json();',
+      '  await fetch(body.url);',
+      '  if (!ALLOWED.has(new URL(body.url).hostname)) return;',
+    );
+    expect(found(late)).toEqual(['VS-SSRF:HIGH']);
+  });
+});
+
 describe('시크릿 마스킹', () => {
   it('비밀번호 리터럴과 토큰 값을 가린다', () => {
     const token = ['sk', '_live_', 'Q'.repeat(24)].join('');

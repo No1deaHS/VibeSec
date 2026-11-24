@@ -1,6 +1,6 @@
 /**
  * 함수 내부(intra-procedural) 오염 추적.
- * 사용자 입력 출처(req.query, location.search ...)에서 시작한 값이 변수·문자열 결합·전달 함수를 거쳐
+ * 사용자 입력 출처(req.query, location.search, await req.json() ...)에서 시작한 값이 변수·문자열 결합·전달 함수를 거쳐
  * 위험 함수 인자까지 흐르는지 판단한다. 숫자 변환·이스케이프 함수는 오염을 끊는 정화(sanitizer)로 본다.
  */
 import type { NodePath } from '@babel/traverse';
@@ -223,6 +223,33 @@ function destructuredRequestChain(param: AnyPath, identifier: t.Identifier): str
 const isDestructuredRequestParam = (param: AnyPath, identifier: t.Identifier): boolean =>
   destructuredRequestChain(param, identifier) !== null;
 
+/** Fetch API Request 의 본문 읽기 메서드 (Next.js Route Handler·Hono·SvelteKit·Remix) */
+const BODY_READ_METHODS = new Set(['json', 'formData', 'text']);
+
+/**
+ * 요청 본문을 읽는 호출이면 메서드 이름: req.json(), request.formData(), event.request.text(), c.req.json(),
+ * (r: NextRequest) 의 r.json(). 인자가 있는 c.json(data) 는 Hono 의 응답 함수이고,
+ * 서버가 보낸 fetch 의 응답(res.json())은 요청 객체가 아니므로 제외한다.
+ */
+export function requestBodyRead(rawPath: AnyPath | null | undefined): string | null {
+  if (!rawPath?.node) return null;
+  const path = unwrap(rawPath);
+  const node = path.node as t.Node;
+  if ((node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') || node.arguments.length > 0) {
+    return null;
+  }
+  const callee = node.callee;
+  const method = propertyName(callee);
+  if (!method || !BODY_READ_METHODS.has(method)) return null;
+  const chain = memberChain((callee as t.MemberExpression | t.OptionalMemberExpression).object);
+  const [root, second] = chain ?? [];
+  if (!root || (chain?.length ?? 0) > 2) return null;
+  if (second) return second === 'req' || second === 'request' ? method : null;
+  if (REQUEST_ROOTS.has(root)) return method;
+  const binding = path.scope.getBinding(root);
+  return binding?.kind === 'param' && /Request$/.test(typeReferenceName(binding.identifier) ?? '') ? method : null;
+}
+
 /**
  * 가공 없이 꺼낸 요청 값의 경로: req.body.id → ['req','body','id'].
  * const { id } = req.body, ({ body }: Request) 의 body.id 처럼 변수·구조 분해를 따라가고,
@@ -240,6 +267,10 @@ export function requestChain(rawPath: AnyPath | null | undefined, depth = 0): st
     while (root.isMemberExpression() || root.isOptionalMemberExpression()) root = root.get('object') as AnyPath;
     const base = requestChain(root, depth + 1);
     return base ? [...base, ...chain.slice(1)] : null;
+  }
+  // await req.json() 은 파싱된 JSON 본문(req.body)이라 객체가 들어올 수 있다. formData()·text() 의 값은 항상 문자열이다.
+  if (node.type === 'AwaitExpression') {
+    return requestBodyRead(path.get('argument') as AnyPath) === 'json' ? ['req', 'body'] : null;
   }
   if (node.type !== 'Identifier') return null;
   const binding = path.scope.getBinding(node.name);
@@ -407,6 +438,8 @@ export class TaintTracker {
   private call(path: AnyPath, node: t.CallExpression | t.OptionalCallExpression, depth: number, seen: Set<t.Node>) {
     const callee = node.callee;
     if (callee.type === 'Identifier' && SOURCE_CALLS.has(callee.name)) return true;
+    // await req.json()·formData()·text(): 변수에 담거나 구조 분해해도 이 호출까지 거슬러 올라와 오염으로 본다.
+    if (requestBodyRead(path)) return true;
     if (isSanitizerCall(node)) return false;
 
     const args = path.get('arguments') as AnyPath[];
