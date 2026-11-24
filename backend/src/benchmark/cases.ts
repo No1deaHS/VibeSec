@@ -11,7 +11,9 @@
  * + URL 검증처럼 보이지만 허용 목록이 아닌 검사(isString·isValidUrl·요청이 보낸 목록)와 고정 목록 검사 함수 (취약 3 + 안전 1)
  * + 같은 기준을 경로·리다이렉트에도: 형식만 보는 함수·요청이 보낸 목록, 함수 안에서 바뀌는 목록,
  *   뜻이 반대인 이름(isDisallowedHost), NextResponse.redirect(url, 303)·new URL(값, req.url) (취약 7 + 안전 5)
- *   = 243 케이스.
+ * + 후속: new URL(고정 경로, 사용자 입력), 변수에 담지 않은 요청 값 검사, 우회되는 모양 검사(/\evil.com)와 출처 비교,
+ *   Response.redirect·next/navigation redirect() (취약 7 + 안전 6)
+ *   = 256 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2647,6 +2649,176 @@ export async function POST(req: Request) {
   const next = String(form.get('next') ?? '');
   const target = RETURN_PATHS.includes(next) ? next : '/dashboard';
   return NextResponse.redirect(new URL(target, req.url), 303);
+}`,
+  ),
+
+  // ── 검증 기준 후속: new URL 기준 주소, 멤버 식 검사, 우회되는 모양 검사, Fetch·Next.js 리다이렉트 ──
+  // new URL(고정 경로, 사용자 입력): 상대 경로는 기준 주소의 호스트로 간다
+  v(
+    'VS-REDIRECT',
+    11,
+    'app/api/tenants/switch/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  return NextResponse.redirect(new URL('/home', body.tenantUrl));
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    13,
+    'app/api/integrations/check/route.ts',
+    `
+export async function POST(req: Request) {
+  const body = await req.json();
+  const res = await fetch(new URL('/api/health', body.apiBase));
+  return Response.json({ ok: res.ok });
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    11,
+    'app/api/integrations/check/route.ts',
+    `
+const ALLOWED_HOSTS = new Set(['api.partner-a.com', 'api.partner-b.com']);
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  const base = new URL(body.apiBase);
+  if (base.protocol !== 'https:' || !ALLOWED_HOSTS.has(base.hostname)) {
+    return Response.json({ error: '허용되지 않은 주소' }, { status: 400 });
+  }
+  const res = await fetch(new URL('/api/health', base));
+  return Response.json({ ok: res.ok });
+}`,
+  ),
+  // 변수에 담지 않은 요청 값(req.query.file·body.file)을 그대로 검사해도 같은 값이면 검증이다
+  s(
+    'VS-PATH',
+    11,
+    'routes/docs.js',
+    `
+const DOCS = ['terms.pdf', 'privacy.pdf'];
+app.get('/docs', (req, res) => {
+  if (!DOCS.includes(req.query.file)) return res.sendStatus(404);
+  res.send(fs.readFileSync(path.join(__dirname, 'docs', req.query.file)));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    12,
+    'app/api/docs/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const DOCS = ['terms.pdf', 'privacy.pdf'];
+
+export async function POST(req: Request) {
+  const body = await req.json();
+  if (!DOCS.includes(body.file)) return new Response('Not found', { status: 404 });
+  return new Response(await readFile(path.join(process.cwd(), 'docs', body.file)));
+}`,
+  ),
+  v(
+    'VS-PATH',
+    11,
+    'routes/docs.js',
+    `
+const DOCS = ['terms.pdf', 'privacy.pdf'];
+app.get('/docs', (req, res) => {
+  if (!DOCS.includes(req.query.name)) return res.sendStatus(404);
+  res.send(fs.readFileSync(path.join(__dirname, 'docs', req.query.file)));
+});`,
+  ),
+  // '/' 로 시작하고 '//' 가 아닌지만 보는 검사는 /\evil.com·/<탭>/evil.com 으로 우회된다 (이전 VS-REDIRECT 가이드의 코드)
+  v(
+    'VS-REDIRECT',
+    12,
+    'routes/login.js',
+    `
+router.post('/login', (req, res) => {
+  const next = String(req.query.next ?? '/');
+  res.redirect(next.startsWith('/') && !next.startsWith('//') ? next : '/');
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    13,
+    'app/api/auth/callback/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+export async function GET(req: Request) {
+  const next = new URL(req.url).searchParams.get('next') ?? '/';
+  const target = /^\\/(?!\\/)/.test(next) ? next : '/';
+  return NextResponse.redirect(new URL(target, req.url));
+}`,
+  ),
+  // URL 파서로 해석한 출처를 비교하면 우회되지 않는다 (현재 VS-REDIRECT 가이드의 코드)
+  s(
+    'VS-REDIRECT',
+    10,
+    'routes/login.js',
+    `
+const APP_ORIGIN = 'https://app.example.com';
+router.post('/login', (req, res) => {
+  const target = new URL(String(req.query.next ?? '/'), APP_ORIGIN);
+  res.redirect(target.origin === APP_ORIGIN ? target.pathname + target.search : '/');
+});`,
+  ),
+  s(
+    'VS-REDIRECT',
+    11,
+    'app/api/auth/callback/route.ts',
+    `
+import { NextResponse } from 'next/server';
+
+export async function GET(req: Request) {
+  const next = new URL(req.url).searchParams.get('next') ?? '/';
+  const sameSite = new URL(next, req.url).origin === new URL(req.url).origin;
+  return NextResponse.redirect(new URL(sameSite ? next : '/', req.url));
+}`,
+  ),
+  // Fetch API 의 Response.redirect, next/navigation 의 redirect()
+  v(
+    'VS-REDIRECT',
+    14,
+    'app/api/oauth/return/route.ts',
+    `
+export async function POST(req: Request) {
+  const { returnUrl } = await req.json();
+  return Response.redirect(returnUrl, 302);
+}`,
+  ),
+  v(
+    'VS-REDIRECT',
+    15,
+    'app/after-login/page.tsx',
+    `
+'use client';
+import { redirect, useSearchParams } from 'next/navigation';
+
+export default function AfterLogin() {
+  const next = useSearchParams().get('next') ?? '/';
+  redirect(next);
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    12,
+    'app/after-login/page.tsx',
+    `
+'use client';
+import { redirect, useSearchParams } from 'next/navigation';
+
+const RETURN_PATHS = ['/dashboard', '/settings'];
+
+export default function AfterLogin() {
+  const next = useSearchParams().get('next') ?? '/';
+  redirect(RETURN_PATHS.includes(next) ? next : '/dashboard');
 }`,
   ),
 ];

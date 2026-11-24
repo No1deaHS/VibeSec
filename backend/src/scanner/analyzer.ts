@@ -21,9 +21,11 @@ import {
   allowlistCallPolarity,
   type ConditionalGuard,
   dynamicPaths,
+  FIXED_ORIGIN,
   flip,
   isGuardedConditional,
   isNumericSafe,
+  isOwnOriginUrl,
   isSanitizerCall,
   isStaticValue,
   leadingStatic,
@@ -85,7 +87,8 @@ type ModuleKey =
   | 'node-fetch'
   | 'request'
   | 'superagent'
-  | 'needle';
+  | 'needle'
+  | 'next/navigation';
 
 const MODULE_SOURCES: Record<string, ModuleKey> = {
   child_process: 'child_process',
@@ -137,6 +140,7 @@ const MODULE_SOURCES: Record<string, ModuleKey> = {
   request: 'request',
   superagent: 'superagent',
   needle: 'needle',
+  'next/navigation': 'next/navigation',
 };
 
 /** import 없이 쓰인 조각 코드를 위한 관용적 이름 */
@@ -499,14 +503,28 @@ function exits(node: t.Statement): boolean {
   return !!last && exits(last);
 }
 
-/** 경로 식이 참조하는 변수 이름 (변수 초기값이 참조하는 이름까지 한 단계) */
-function referencedNames(target: AnyPath): Set<string> {
+/**
+ * 경로 식이 참조하는 변수 이름과 멤버 식(변수 초기값이 참조하는 것까지 한 단계).
+ * req.query.file 처럼 변수에 담지 않고 바로 쓴 값도 같은 멤버 식을 검사한 조건이면 검증으로 본다.
+ */
+function referencedKeys(target: AnyPath): Set<string> {
   const names = new Set<string>();
+  const addChain = (node: t.Node) => {
+    const chain = memberChain(node);
+    if (chain && chain.length > 1) names.add(chain.join('.'));
+  };
   const collect = (p: AnyPath) => {
     if (p.isIdentifier()) names.add(p.node.name);
+    addChain(p.node);
     p.traverse({
       Identifier(inner: AnyPath) {
         if (inner.isReferencedIdentifier()) names.add(inner.node.name);
+      },
+      MemberExpression(inner: AnyPath) {
+        addChain(inner.node);
+      },
+      OptionalMemberExpression(inner: AnyPath) {
+        addChain(inner.node);
       },
     });
   };
@@ -542,7 +560,9 @@ function pathGuardPolarity(
   if (node.type === 'UnaryExpression' && node.operator === '!')
     return flip(pathGuardPolarity(node.argument, names, scope, isTrustedList));
   if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
-  const isSubject = (n: t.Node | null | undefined) => n?.type === 'Identifier' && names.has(n.name);
+  // file 또는 req.query.file 처럼 경로 식이 쓰는 것과 같은 변수·멤버 식을 검사하는지
+  const isSubject = (n: t.Node | null | undefined) =>
+    n?.type === 'Identifier' ? names.has(n.name) : names.has(memberChain(n)?.join('.') ?? '');
   const args = node.arguments as t.Node[];
   const callee = node.callee;
   if (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') {
@@ -566,7 +586,7 @@ function pathGuardPolarity(
 
 /** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
 function isPathGuarded(sink: AnyPath, target: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
-  const names = referencedNames(target);
+  const names = referencedKeys(target);
   return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope, isTrustedList));
 }
 
@@ -591,8 +611,6 @@ function typeGuardPolarity(node: t.Node, keys: Set<string>): Polarity | null {
 
 // ── URL 검증 인식 (VS-SSRF) ───────────────────────────────
 
-/** 고정 출처 접두어. 끝의 / 가 없으면 'https://hooks.slack.com' 이 hooks.slack.com.evil.com 도 통과시킨다. */
-const FIXED_ORIGIN = /^https?:\/\/[^/?#\s]+[/?#]/i;
 const URL_PARTS = new Set(['hostname', 'host', 'origin', 'href']);
 
 /** 식이 가리키는 URL 값의 키 후보: body.url → ['body.url'], target.hostname → [..., 'target'], new URL(x).host → [..., x] */
@@ -612,6 +630,8 @@ function urlKeys(node: t.Node | null | undefined): string[] {
       current.callee.type === 'Identifier' &&
       current.callee.name === 'URL'
     ) {
+      // new URL(경로, 기준): 상대 경로면 목적지 호스트는 기준이 정하므로 기준도 검사 대상이다
+      if (current.arguments[1]) keys.push(...urlKeys(current.arguments[1]));
       current = current.arguments[0] ?? null;
     } else break;
   }
@@ -717,9 +737,7 @@ function sameOriginUrlInput(path: AnyPath, depth = 0): AnyPath | null {
   if (node.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL') return null;
   const [input, base] = current.get('arguments') as AnyPath[];
   if (!input?.node || !base?.node) return null;
-  const chain = memberChain(base.node);
-  const requestUrl = ['req', 'request'].includes(chain?.[0] ?? '') && ['url', 'nextUrl'].includes(chain?.[1] ?? '');
-  return requestUrl || isStaticValue(base) ? input : null;
+  return isOwnOriginUrl(base.node) || isStaticValue(base) ? input : null;
 }
 
 /**
@@ -1239,7 +1257,11 @@ class FileAnalyzer {
   private readonly guards: ConditionalGuard = {
     isTrustedList: (at, node) => this.isTrustedList(at, node),
     isTainted: (path) => this.tainted(path),
+    shapeChecks: 'any',
   };
+
+  /** 리다이렉트 목적지 검증: x.startsWith('/') 같은 모양 검사는 /\evil.com 으로 우회되어 고정 출처 접두어만 인정 */
+  private readonly redirectGuards: ConditionalGuard = { ...this.guards, shapeChecks: 'fixed-origin' };
 
   private hasFixedOrigin(path: AnyPath): boolean {
     const segments = stringSegments(path);
@@ -1544,7 +1566,7 @@ class FileAnalyzer {
     // new URL(next, req.url): 기준이 요청 자신의 주소면 첫 인자(next)가 같은 사이트 경로인지만 보면 된다
     const relative = sameOriginUrlInput(path);
     if (relative) return this.isSafeRelativePath(relative);
-    if (isGuardedConditional(path, this.guards)) return true;
+    if (isGuardedConditional(path, this.redirectGuards)) return true;
     const segments = stringSegments(path);
     if (!segments) return false;
     const prefix = leadingStatic(segments);
@@ -1554,10 +1576,19 @@ class FileAnalyzer {
   // VS-REDIRECT (호출형)
   private checkRedirectCall(path: AnyPath, callee: Callee, args: AnyPath[]): void {
     const { fn, root } = callee;
+    // next/navigation 의 redirect(url)·permanentRedirect(url): 서버 컴포넌트·서버 액션·클라이언트 렌더링 중 이동
+    if (callee.module === 'next/navigation' && (fn === 'redirect' || fn === 'permanentRedirect')) {
+      const target = args[0];
+      if (target?.node && this.tainted(target) && !this.isSafeRelativePath(target)) {
+        this.add('VS-REDIRECT', path.node, 'HIGH', `검증하지 않은 사용자 입력 URL 로 ${fn}() 합니다.`);
+      }
+      return;
+    }
+    // Response.redirect(url, 302) 는 Fetch API 의 정적 메서드 (Route Handler·Cloudflare Workers·Deno)
     if (
       fn === 'redirect' &&
       root &&
-      (RESPONSE_OBJECTS.has(root) || root === 'ctx' || root === 'NextResponse' || root === 'h')
+      (RESPONSE_OBJECTS.has(root) || ['ctx', 'NextResponse', 'Response', 'h'].includes(root))
     ) {
       // res.redirect(301, url) 은 상태 코드 뒤가, NextResponse.redirect(url, 303)·reply.redirect(url, 301) 은 첫 인자가 목적지
       const target = args.length > 1 && isNumericSafe(args[0] as AnyPath) ? args[args.length - 1] : args[0];

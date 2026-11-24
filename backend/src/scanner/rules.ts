@@ -388,13 +388,15 @@ res.redirect(req.query.next);
 
 ## 안전한 코드
 \`\`\`js
-const next = String(req.query.next ?? '/');
-res.redirect(next.startsWith('/') && !next.startsWith('//') ? next : '/');
+// URL 파서로 해석해 이 사이트 안의 경로만 허용한다
+const APP_ORIGIN = 'https://app.example.com';
+const target = new URL(String(req.query.next ?? '/'), APP_ORIGIN);
+res.redirect(target.origin === APP_ORIGIN ? target.pathname + target.search : '/');
 \`\`\`
 
 ## 체크리스트
-- 같은 사이트 상대 경로만 허용하거나 목적지 허용 목록을 쓴다.
-- \`//evil.com\`, \`/\\evil.com\` 처럼 프로토콜 상대 URL 도 막는다.`,
+- 같은 사이트 경로만 허용하거나 목적지 허용 목록을 쓴다.
+- \`next.startsWith('/')\` 같은 문자열 검사 대신 URL 파서로 해석한 출처(origin)를 비교한다. \`//evil.com\`, \`/\\evil.com\`, \`/<탭>/evil.com\` 은 \`/\` 로 시작해도 브라우저가 다른 사이트로 이동한다.`,
   },
   {
     code: 'VS-EVAL',

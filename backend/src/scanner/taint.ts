@@ -152,6 +152,36 @@ export function isSourceChain(chain: string[]): boolean {
   return false;
 }
 
+/** 요청 자신의 주소를 담는 속성: req.url·request.nextUrl (Next.js·Hono·SvelteKit 의 Request) */
+const OWN_URL_PROPS = new Set(['url', 'nextUrl']);
+
+/**
+ * 이 사이트 자신의 주소인지: 서버의 요청 주소(req.url·request.nextUrl·c.req.url·event.request.url, 끝에 .origin·.href)나
+ * 브라우저의 현재 페이지 주소(location·location.href·location.origin·document.URL·document.baseURI).
+ * 경로·쿼리는 사용자 입력이지만 출처(호스트)는 사이트가 정하므로, new URL(고정 경로, 이 값) 은 같은 출처다.
+ */
+export function isOwnOriginUrl(node: t.Node | null | undefined): boolean {
+  const chain = memberChain(node);
+  if (!chain) return false;
+  const last = chain[chain.length - 1] ?? '';
+  const i = chain.findIndex(
+    (part, k) => (part === 'req' || part === 'request') && OWN_URL_PROPS.has(chain[k + 1] ?? ''),
+  );
+  if (i === 0 || i === 1) {
+    const rest = chain.slice(i + 2);
+    return rest.length === 0 || (rest.length === 1 && (last === 'origin' || last === 'href'));
+  }
+  if (chain.length === 2 && chain[0] === 'document') return ['URL', 'documentURI', 'baseURI'].includes(last);
+  const j = chain.indexOf('location');
+  const onPage = j === 0 || (j === 1 && ['window', 'document', 'self'].includes(chain[0] ?? ''));
+  return onPage && (j === chain.length - 1 || (j === chain.length - 2 && (last === 'href' || last === 'origin')));
+}
+
+/** 'https://api.example.com/x' 처럼 스킴이 있는 고정 주소: new URL(이 값, 기준) 은 기준을 무시한다 */
+function isAbsoluteUrlValue(path: AnyPath | undefined): boolean {
+  return !!path?.node && isStaticValue(path) && /^[a-z][a-z\d+.-]*:/i.test(literalText(path));
+}
+
 /** 구조 분해 패턴 안에서 식별자까지의 키 경로: ({ query: { to } }) 의 to → ['query', 'to'] */
 export function patternKeys(pattern: t.Node | null | undefined, target: t.Identifier): string[] | null {
   if (!pattern) return null;
@@ -394,10 +424,13 @@ export class TaintTracker {
         const callee = node.callee;
         if (callee.type !== 'Identifier' || !PASSTHROUGH_CONSTRUCTORS.has(callee.name)) return false;
         const args = path.get('arguments') as AnyPath[];
-        // new URL('/login', request.url): 경로가 고정이면 기준 URL 이 입력이어도 목적지는 같은 출처다.
+        // new URL(경로, 기준): 경로가 'https://…' 처럼 절대 주소면 기준은 무시되고, 상대 경로면 기준의 호스트로 간다.
+        // 기준이 사이트 자신의 주소(request.url·location.href)면 같은 출처이고, 요청 값(body.base)이면 공격자가 호스트를 정한다.
         if (callee.name === 'URL') {
-          const first = args[0];
-          return !!first && !isStaticValue(first) && this.check(first, depth + 1, seen);
+          const [first, base] = args;
+          if (first && !isStaticValue(first) && this.check(first, depth + 1, seen)) return true;
+          if (!base?.node || isAbsoluteUrlValue(first) || isOwnOriginUrl(base.node)) return false;
+          return this.check(base, depth + 1, seen);
         }
         return this.any(args, depth, seen);
       }
@@ -639,33 +672,87 @@ export function allowlistCallPolarity(node: t.Node, ctx: GuardContext): Polarity
   return ALLOWLIST_NAME.test(name) ? 'safe-if-true' : null;
 }
 
-/** 조건식 전체의 방향: !·&&·|| 를 풀어 검증 호출의 방향을 합친다 (a && b 가 참이면 둘 다 참, a || b 가 거짓이면 둘 다 거짓) */
-function conditionPolarity(node: t.Node, leaf: (n: t.Node) => Polarity | null): Polarity | null {
-  if (node.type === 'ParenthesizedExpression') return conditionPolarity(node.expression, leaf);
-  if (node.type === 'UnaryExpression' && node.operator === '!') return flip(conditionPolarity(node.argument, leaf));
+/**
+ * 조건식 전체의 방향: !·&&·|| 를 풀어 검증 조건의 방향을 합친다 (a && b 가 참이면 둘 다 참, a || b 가 거짓이면 둘 다 거짓).
+ * const ok = u.origin === APP_ORIGIN; … ok ? x : '/' 처럼 조건을 담은 const 변수는 초기값까지 따라간다.
+ */
+function conditionPolarity(path: AnyPath, leaf: (p: AnyPath) => Polarity | null, depth = 0): Polarity | null {
+  const node = path.node as t.Node;
+  if (depth > 3) return null;
+  if (node.type === 'ParenthesizedExpression') {
+    return conditionPolarity(path.get('expression') as AnyPath, leaf, depth + 1);
+  }
+  if (node.type === 'UnaryExpression' && node.operator === '!') {
+    return flip(conditionPolarity(path.get('argument') as AnyPath, leaf, depth + 1));
+  }
   if (node.type === 'LogicalExpression' && node.operator !== '??') {
     const wanted: Polarity = node.operator === '&&' ? 'safe-if-true' : 'safe-if-false';
-    const parts = [conditionPolarity(node.left, leaf), conditionPolarity(node.right, leaf)];
+    const parts = [
+      conditionPolarity(path.get('left') as AnyPath, leaf, depth + 1),
+      conditionPolarity(path.get('right') as AnyPath, leaf, depth + 1),
+    ];
     return parts.includes(wanted) ? wanted : null;
   }
-  return leaf(node);
+  if (node.type === 'Identifier') {
+    const binding = path.scope.getBinding(node.name);
+    const init = binding?.kind === 'const' ? ((binding.path as AnyPath).get('init') as AnyPath | undefined) : undefined;
+    return init?.node ? conditionPolarity(init, leaf, depth + 1) : null;
+  }
+  return leaf(path);
 }
 
-/** 값의 모양을 고정 접두어·정규식으로 확인하는 메서드 (조건식 검증에서 인정) */
+/** 고정 출처 접두어. 끝의 / 가 없으면 'https://hooks.slack.com' 이 hooks.slack.com.evil.com 도 통과시킨다. */
+export const FIXED_ORIGIN = /^https?:\/\/[^/?#\s]+[/?#]/i;
+const ORIGIN_PARTS = new Set(['origin', 'host', 'hostname']);
+
+/**
+ * u.origin === '고정 출처'·u.origin === location.origin 처럼 URL 파서로 해석한 출처를 고정값이나 사이트 자신의 출처와 비교하는지.
+ * 파서는 /\evil.com·/<탭>/evil.com 도 evil.com 으로 해석하므로, 문자열 모양 검사와 달리 우회되지 않는다.
+ */
+function originComparison(path: AnyPath): Polarity | null {
+  const node = path.node as t.Node;
+  if (node.type !== 'BinaryExpression' || !['===', '==', '!==', '!='].includes(node.operator)) return null;
+  const isOrigin = (p: AnyPath) => ORIGIN_PARTS.has(propertyName(p.node) ?? '');
+  // location.origin·request.nextUrl.origin·new URL(request.url).origin
+  const isOwnOrigin = (p: AnyPath) => {
+    if (isOwnOriginUrl(p.node)) return true;
+    if (!isOrigin(p)) return false;
+    const object = unwrap(p.get('object') as AnyPath).node as t.Node;
+    return (
+      object.type === 'NewExpression' &&
+      object.callee.type === 'Identifier' &&
+      object.callee.name === 'URL' &&
+      isOwnOriginUrl(object.arguments[0])
+    );
+  };
+  const compared = (a: AnyPath, b: AnyPath) => isOrigin(a) && !isOwnOrigin(a) && (isStaticValue(b) || isOwnOrigin(b));
+  const [left, right] = [path.get('left'), path.get('right')] as AnyPath[];
+  if (!left || !right || (!compared(left, right) && !compared(right, left))) return null;
+  return node.operator.startsWith('!') ? 'safe-if-false' : 'safe-if-true';
+}
+
+/** 값의 모양을 고정 접두어·정규식으로 확인하는 메서드 */
 const SHAPE_METHODS = new Set(['startsWith', 'test', 'match']);
 
 export interface ConditionalGuard {
   /** at 위치에서 본 node 가 고정 목록인지 (analyzer 가 오염 추적으로 판단) */
   isTrustedList: (at: AnyPath, node: t.Node) => boolean;
   isTainted: (path: AnyPath) => boolean;
+  /**
+   * startsWith·test·match 로 모양만 확인한 조건을 검증으로 볼지.
+   * 'any': 링크 주소(javascript: 차단)·파일 이름처럼 모양으로 충분한 곳.
+   * 'fixed-origin': 리다이렉트처럼 x.startsWith('/') && !x.startsWith('//') 가 /\evil.com·/<탭>/evil.com 으로
+   * 우회되는 곳. startsWith('https://고정 출처/') 만 인정한다.
+   */
+  shapeChecks: 'any' | 'fixed-origin';
 }
 
 /**
  * `ALLOWED.includes(x) ? x : '/'` 처럼 검증 조건으로 감싼 값인지. 식별자는 초기값까지 따라간다.
  * 조건이 참일 때 안전하면 거짓 쪽이, 거짓일 때 안전하면 참 쪽이 사용자 입력이 아니어야 한다
  * (`isDisallowed(x) ? '/' : x` 는 안전, `ALLOWED.includes(x) ? '/' : x` 는 위험).
- * 허용 목록 판단은 allowlistCallPolarity 와 같고, startsWith·test·match 로 모양을 확인한 조건도 인정한다.
- * 이름·모양을 보는 휴리스틱이며 최종 판단은 AI 검증 단계가 한다.
+ * 인정하는 조건: 허용 목록(allowlistCallPolarity), URL 파서로 해석한 출처 비교(originComparison),
+ * startsWith·test·match 모양 검사(guard.shapeChecks 에 따라). 휴리스틱이며 최종 판단은 AI 검증 단계가 한다.
  */
 export function isGuardedConditional(rawPath: AnyPath | null | undefined, guard: ConditionalGuard, depth = 0): boolean {
   if (!rawPath?.node || depth > 3) return false;
@@ -679,11 +766,18 @@ export function isGuardedConditional(rawPath: AnyPath | null | undefined, guard:
   if (node.type !== 'ConditionalExpression') return false;
   // 삼항식은 어느 값을 검사했는지 따지지 않고, 검사 호출과 갈래의 방향만 본다
   const ctx: GuardContext = { isSubject: () => true, isTrustedList: (list) => guard.isTrustedList(path, list) };
-  const leaf = (n: t.Node): Polarity | null => {
+  const leaf = (p: AnyPath): Polarity | null => {
+    const n = p.node as t.Node;
+    if (n.type === 'BinaryExpression') return originComparison(p);
     if (n.type !== 'CallExpression' && n.type !== 'OptionalCallExpression') return null;
-    return SHAPE_METHODS.has(propertyName(n.callee) ?? '') ? 'safe-if-true' : allowlistCallPolarity(n, ctx);
+    const method = propertyName(n.callee) ?? '';
+    if (!SHAPE_METHODS.has(method)) return allowlistCallPolarity(n, ctx);
+    if (guard.shapeChecks === 'any') return 'safe-if-true';
+    const prefix = (p.get('arguments') as AnyPath[])[0];
+    const fixedOrigin = !!prefix && isStaticValue(prefix) && FIXED_ORIGIN.test(literalText(prefix));
+    return method === 'startsWith' && fixedOrigin ? 'safe-if-true' : null;
   };
-  const polarity = conditionPolarity(node.test, leaf);
+  const polarity = conditionPolarity(path.get('test') as AnyPath, leaf);
   if (!polarity) return false;
   return !guard.isTainted(path.get(polarity === 'safe-if-true' ? 'alternate' : 'consequent') as AnyPath);
 }
