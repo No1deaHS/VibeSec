@@ -236,13 +236,15 @@ cd backend
 npm test            # 단위 + 통합 (실제 PostgreSQL 테스트 DB·Redis·BullMQ 워커, AI 만 가짜)
 npm run benchmark   # 탐지 정확도 표
 npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처음 실행 시 내려받기)
+npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
 npm run lint && npm run typecheck
 ```
 
 - `test/scanner.test.ts`: 벤치마크 276건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, Supabase·Firebase·공개 환경 변수, Fetch API 요청 본문 출처(Next.js Route Handler·SvelteKit·Hono), Next.js page searchParams·동적 경로 params·서버 액션 인자, 경로·리다이렉트·URL 허용 목록 검증 공통 기준(고정 목록·허용 목록 이름·반대 뜻 이름·URL 출처 비교), 규칙 가이드의 안전한 코드가 탐지되지 않는지, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·추천 코드 재검사·UNVERIFIED 폴백
 - `test/dependencies.test.ts`: package.json·lock 해석, OSV·npm 응답 판정(가짜 fetch), 조회 실패 시 건너뛰기
-- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증·의존성 점검 선택, 권한(404)·검증·413·429
+- `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증·의존성 점검 선택, 권한(404)·검증·413·429, 보안 헤더(정상·401·404 응답과 `/docs`, 운영 HSTS)
+- `frontend/src/lib/security-headers.test.ts`: 페이지 보안 헤더(CSP·X-Frame-Options·X-Content-Type-Options·Referrer-Policy·Permissions-Policy) 설정
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
