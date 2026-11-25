@@ -4,7 +4,7 @@
  * - 시크릿을 가린 취약 구간·주변 문맥, 입력이 같은 탐지는 한 묶음으로 한 번만 부른다(aiInputKey)
  * - 추천 코드 재검사, 심각도·신뢰도 순으로 상한까지만, 동시 3개
  * - 외부 데이터로 판정하는 규칙(의존성)은 코드만 보는 AI 가 판단할 수 없어 보내지 않는다
- * 받은 판정은 모델별로 저장해 두고, 다시 실행하면 같은 입력은 다시 부르지 않는다 (워커의 이전 판정 재사용과 같은 조건).
+ * 받은 판정은 모델별로 저장해 두고, 다시 실행하면 같은 입력은 다시 부르지 않는다 (판정을 받지 못한 UNVERIFIED 만 다시 부름).
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
@@ -89,13 +89,16 @@ export function planAiTargets(findings: AiFinding[], contentOf: (f: AiFinding) =
 }
 
 /**
- * 묶음 하나의 첫 요청 입력 토큰 어림값 (시스템 프롬프트 + 프롬프트).
- * 한글은 글자당 약 1토큰, 나머지(코드·영문)는 3자당 약 1토큰으로 센다. 실제와 ±30% 정도 다를 수 있다.
+ * 실측 보정 배수: 한글 1자 = 1토큰, 나머지 3자 = 1토큰으로 센 값보다 실제 입력이 약 1.8배였다
+ * (2026-11-25 claude-opus-5-5, 요청 139회 평균 약 1,550 토큰. 구조화 출력 스키마 등 요청에 붙는 몫 포함).
  */
+const INPUT_CALIBRATION = 1.8;
+
+/** 묶음 하나의 첫 요청 입력 토큰 어림값 (시스템 프롬프트 + 프롬프트, 실측 보정 포함) */
 export function estimateInputTokens(target: AiTarget): number {
   const text = SYSTEM_PROMPT + buildPrompt(target.input, null);
   const hangul = text.match(/[가-힣]/g)?.length ?? 0;
-  return Math.ceil(hangul + (text.length - hangul) / 3);
+  return Math.ceil((hangul + (text.length - hangul) / 3) * INPUT_CALIBRATION);
 }
 
 const MAX_FAILURE_STREAK = 6;
@@ -187,15 +190,16 @@ interface VerdictCacheFile {
   results: Record<string, VerifyResult>;
 }
 
-/** 이전 실행의 판정. 모델이 다르면 쓰지 않고, 워커처럼 UNVERIFIED·재검사 실패 추천(INVALID)은 다시 부른다. */
+/**
+ * 이전 실행의 판정. 모델이 다르면 쓰지 않고, 판정을 받지 못한 UNVERIFIED 만 다시 부른다.
+ * 워커는 재검사에 실패한 추천 코드(INVALID)도 다시 받지만, 측정에는 판정(CONFIRMED·REJECTED)만 필요하므로 재사용한다.
+ */
 export function loadVerdictCache(file: string, model: string): Map<string, VerifyResult> {
   if (!existsSync(file)) return new Map();
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8')) as VerdictCacheFile;
     if (saved.model !== model) return new Map();
-    return new Map(
-      Object.entries(saved.results).filter(([, r]) => r.verdict !== 'UNVERIFIED' && r.suggestionStatus !== 'INVALID'),
-    );
+    return new Map(Object.entries(saved.results).filter(([, r]) => r.verdict !== 'UNVERIFIED'));
   } catch {
     return new Map(); // 깨진 파일은 무시하고 다시 부른다
   }
