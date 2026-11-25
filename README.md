@@ -53,6 +53,7 @@ GitHub ──Webhook──▶ API: 서명 검증 → webhook_events 기록 → �
 | `backend/src/github` | GitHub App: API 클라이언트(App JWT·설치 토큰, `client.ts`), Webhook 서명 검증·이벤트 해석(`webhook.ts`), PR 파일 내려받기·스캔·코멘트(`pr-scan.ts`, `comment.ts`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 276건) |
+| `backend/scripts` | 벤치마크 표, 외부 검증, self-scan, 성능 측정(`perf/`, [성능](#성능)) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -299,6 +300,53 @@ GitHub 연동에서 추가한 테이블 (`008_github_app.sql`):
 - **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
 - **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
 - **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
+- **성능 다음 단계**: 12주차 측정에서 개선이 필요한 API 가 없어([성능](#성능)) 다음은 하지 않았습니다.
+  - 캐시(Redis 등) 도입과 서버 사양 변경: 조회 API 의 p95 가 15ms 안팎이라 지금은 필요 없습니다.
+  - 프런트엔드 성능과 운영 서버(Lightsail 2vCPU) 측정: 이번에는 로컬 PC 에서 백엔드만 쟀습니다.
+  - `GET /metrics`: 요청할 때마다 그 사용자의 취약점 전체를 집계합니다(2만 건에 약 13ms, 순차 스캔). 사용자당 취약점이 수십만 건 규모가 되면 다시 측정하고 집계 테이블이나 캐시를 검토합니다.
+  - 스캔 처리: 파일 300개에 약 2.5초가 걸리고, 그중 AST 분석은 약 0.5초입니다(분석만 따로 잼). 나머지는 주로 파일 상태와 취약점을 한 행씩 쓰는 DB 쿼리로 보입니다. 처리 시간이 문제가 되면 한 번에 묶어 쓰도록(`unnest`) 바꿉니다.
+
+---
+
+## 성능
+
+`npm run perf`(backend)는 PostgreSQL·Redis 컨테이너가 떠 있어야 합니다.
+- **하는 일**: 테스트 DB(이름이 `_test`로 끝나는 DB만)를 비우고 고정 시드 데이터를 넣은 뒤, 조회 API의 p50·p95와 업로드 스캔 처리 시간을 Markdown 표로 출력합니다.
+- **넣는 데이터**: 사용자 1, 프로젝트 5, 스캔 200, 파일 7,097, 취약점 20,000
+- **같은 표가 나오는 이유**: 데이터, 요청 순서, 횟수가 고정입니다. 다시 돌려도 행 수와 응답 크기는 똑같고, 시간만 실행마다 ±10% 안팎에서 달라집니다.
+- **조회 API 재는 법**: 실제 HTTP(127.0.0.1)로 요청을 하나씩 보냅니다. 예열 20회 뒤 200회를 잽니다. 취약점 목록은 취약점이 가장 많은 스캔(899건)으로 잽니다.
+- **스캔 처리 시간 재는 법**: 벤치마크 사례로 만든 파일 10·100·300개(JS/TS는 파일당 약 3KB)를 올립니다. AI와 의존성 점검은 끕니다. 크기마다 3회 돌려 중앙값을 냅니다.
+- **고치는 기준**: p95가 500ms를 넘는 API만 고칩니다. 원인은 EXPLAIN ANALYZE로 확인하고, 인덱스는 새 마이그레이션으로 추가합니다.
+
+### 12주차 측정 결과: 개선 불필요
+
+2026-11-25에 로컬 PC(Ryzen 7 9700X, Node 24, PostgreSQL 16 Docker)에서 쟀습니다. 모든 조회 API의 p95가 15ms 이내여서 인덱스와 쿼리는 바꾸지 않았습니다. 같은 조건으로 두 번 돌린 값입니다.
+
+| API | 조건 | 응답 행 / 전체 | p50 (1차 · 2차) | p95 (1차 · 2차) |
+|---|---|---|---|---|
+| `GET /scans` | 1쪽 (20개) | 20 / 200 | 1.7 · 1.6 ms | 2.0 · 2.1 ms |
+| `GET /scans` | 프로젝트·상태 필터 | 20 / 40 | 1.6 · 1.5 ms | 2.1 · 1.9 ms |
+| `GET /scans` | 마지막 쪽 (page=10) | 20 / 200 | 1.6 · 1.5 ms | 1.9 · 1.9 ms |
+| `GET /scans/{id}/vulnerabilities` | 필터 없음 | 20 / 771 | 4.3 · 4.0 ms | 5.5 · 5.5 ms |
+| `GET /scans/{id}/vulnerabilities` | `severity=CRITICAL,HIGH` | 20 / 571 | 4.1 · 4.0 ms | 5.3 · 5.4 ms |
+| `GET /scans/{id}/vulnerabilities` | `owasp=A03` | 20 / 222 | 3.9 · 3.8 ms | 5.2 · 4.8 ms |
+| `GET /scans/{id}/vulnerabilities` | `path=src/routes/` | 20 / 43 | 3.1 · 3.0 ms | 4.1 · 4.3 ms |
+| `GET /scans/{id}/vulnerabilities` | `includeRejected`·`size=100`·마지막 쪽 | 99 / 899 | 7.0 · 6.6 ms | 9.9 · 8.6 ms |
+| `GET /projects/{id}` | 스캔 40개 프로젝트 | - | 3.2 · 3.1 ms | 4.5 · 3.7 ms |
+| `GET /metrics` | 취약점 20,000건 집계 | - | 11.8 · 10.8 ms | 14.4 · 13.0 ms |
+
+- **`/metrics` 첫 호출**: 141 · 143 ms 걸립니다. 프로세스마다 한 번 벤치마크 276건을 계산해 두기 때문이고, 그 뒤 호출은 위 표와 같습니다.
+- **가장 느린 두 쿼리의 EXPLAIN ANALYZE**:
+  - `/metrics` 집계(13.3ms): 사용자 한 명이 취약점을 전부 가진 조건이라 `vulnerabilities`를 순차 스캔하고 `scans`와 해시 조인합니다. 행을 다 읽어야 하는 집계라 인덱스로 줄일 여지가 없습니다.
+  - 취약점 목록(2.9ms): `vulnerabilities_scan_severity_idx`로 그 스캔의 899행만 읽고, 상위 20개만 정렬(top-N heapsort)합니다.
+
+| 업로드 파일 수 | 크기 | 탐지 수 | 업로드 응답 (POST→202) | 대기→완료 (1차 · 2차) | 파일당 |
+|---|---|---|---|---|---|
+| 10 | 22.3 KB | 5 | 17 · 18 ms | 122 · 110 ms | 약 11~12 ms |
+| 100 | 273.4 KB | 54 | 24 · 20 ms | 873 · 892 ms | 약 9 ms |
+| 300 | 826.8 KB | 160 | 38 · 36 ms | 2,465 · 2,514 ms | 약 8 ms |
+
+대기(QUEUED→RUNNING)는 15~32ms로, 처리 시간 대부분은 워커의 분석·저장입니다. 줄일 수 있는 곳은 위 향후 과제에 적었습니다.
 
 ---
 
@@ -311,6 +359,7 @@ npm run benchmark   # 탐지 정확도 표
 npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처음 실행 시 내려받기)
 npm run validate:external -- --ai --dry-run   # AI 판정 단계의 예상 호출 수·비용만 (API 호출 없음)
 npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
+npm run perf        # 성능 측정 표 (테스트 DB 를 비우고 고정 데이터로 측정, 위 성능 절)
 npm run lint && npm run typecheck
 ```
 
