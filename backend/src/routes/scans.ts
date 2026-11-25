@@ -248,6 +248,8 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       schema: {
         tags: ['스캔'],
         summary: '내 스캔 목록',
+        description:
+          '최근에 요청한 순으로 돌려준다. status(QUEUED·RUNNING·COMPLETED·FAILED)·projectId 로 거르고, page·size(최대 100)로 나눠 받는다.',
         security: bearerAuth,
         querystring: {
           type: 'object',
@@ -291,6 +293,8 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       schema: {
         tags: ['스캔'],
         summary: '스캔 상태·요약 (폴링 대상)',
+        description:
+          '상태(QUEUED → RUNNING → COMPLETED | FAILED)·진행 단계·점수·심각도별 개수를 돌려준다. POST /scans 응답의 Location 이 가리키는 주소로, 끝날 때까지 폴링한다 (실시간 구독은 /events). 다른 사용자의 스캔은 404.',
         security: bearerAuth,
         params: idParam('scanId'),
         response: { 200: { type: 'object', properties: { data: scanSchema } }, ...errorResponses(401, 404) },
@@ -383,6 +387,8 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       schema: {
         tags: ['스캔'],
         summary: '스캔과 업로드 원문 삭제',
+        description:
+          '스캔과 함께 업로드 파일 원문·취약점·추천 코드 이력을 지운다 (되돌릴 수 없음). 프로젝트는 남는다. 다른 사용자의 스캔은 404.',
         security: bearerAuth,
         params: idParam('scanId'),
         response: { 204: { type: 'null' }, ...errorResponses(401, 404) },
@@ -419,6 +425,8 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       schema: {
         tags: ['스캔'],
         summary: '파일 목록과 파일별 취약점 수',
+        description:
+          '업로드한 파일마다 분석 상태(ANALYZED·SKIPPED·FAILED)·건너뛴 이유·원문 보관 여부·취약점 수(AI 오탐 판정 제외)를 경로 순으로 돌려준다.',
         security: bearerAuth,
         params: idParam('scanId'),
         response: {
@@ -468,6 +476,8 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
       schema: {
         tags: ['스캔'],
         summary: '하이라이팅용 파일 원문과 취약 구간',
+        description:
+          '파일 원문(비밀번호·키 값은 가린 상태)과 그 파일의 취약 구간(줄·열·규칙·AI 판정)을 돌려준다. 원문 보관 기간(기본 7일)이 지났거나 분석 대상이 아니었던 파일은 404.',
         security: bearerAuth,
         params: {
           type: 'object',

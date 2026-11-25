@@ -22,6 +22,8 @@ export const ruleRoutes: FastifyPluginAsync = async (app) => {
       schema: {
         tags: ['가이드'],
         summary: '탐지 규칙 목록 (OWASP·CWE 매핑)',
+        description:
+          '코드 규칙과 의존성 규칙의 코드·이름·OWASP Top 10 2021 분류·CWE·기본 심각도·대상 언어를 돌려준다. owasp(A01~A10)·language 로 거른다. 공개 정보라 인증 없이 조회한다.',
         querystring: {
           type: 'object',
           additionalProperties: false,
@@ -55,6 +57,8 @@ export const ruleRoutes: FastifyPluginAsync = async (app) => {
       schema: {
         tags: ['가이드'],
         summary: '규칙 상세·개선 가이드 (Markdown)',
+        description:
+          '규칙 정보와 개선 가이드(guideMd: 위험 시나리오·취약한 코드·안전한 코드·체크리스트 Markdown)를 돌려준다. 공개 정보라 인증 없이 조회한다. 없는 규칙은 404.',
         params: {
           type: 'object',
           required: ['ruleCode'],

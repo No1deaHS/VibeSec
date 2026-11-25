@@ -204,6 +204,8 @@ export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, opts
       schema: {
         tags: ['인증'],
         summary: '로그아웃 (이 로그인의 Refresh Token 폐기)',
+        description:
+          'Refresh Token 쿠키가 속한 로그인 묶음의 토큰을 모두 폐기하고 쿠키를 지운다. 쿠키가 없거나 이미 폐기된 토큰이어도 204 로 응답한다. 이미 받은 Access Token 은 만료(기본 15분)까지 유효하므로 클라이언트가 메모리에서 지운다.',
         response: { 204: { type: 'null' } },
       },
     },
@@ -222,6 +224,7 @@ export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, opts
       schema: {
         tags: ['인증'],
         summary: '내 정보',
+        description: 'Access Token 의 사용자 id·이메일·가입 시각을 돌려준다.',
         security: bearerAuth,
         response: { 200: { type: 'object', properties: { data: userSchema } }, ...errorResponses(401) },
       },

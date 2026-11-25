@@ -130,6 +130,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRouteOptions> = async (app
       schema: {
         tags: ['프로젝트'],
         summary: '내 프로젝트 목록 (최근 점수·변화)',
+        description: `업로드 때 projectName 으로 묶은 프로젝트마다 스캔 수·마지막 스캔 시각·최근 완료 스캔 ${RECENT_SCORES}개의 점수를 돌려준다. 최근에 스캔한 순.`,
         security: bearerAuth,
         querystring: { type: 'object', additionalProperties: false, properties: { ...pagingQuerySchema } },
         response: {
@@ -160,6 +161,7 @@ export const projectRoutes: FastifyPluginAsync<ProjectRouteOptions> = async (app
       schema: {
         tags: ['프로젝트'],
         summary: '프로젝트 추이: 스캔별 점수·심각도, 직전 스캔 대비 규칙별 변화',
+        description: `완료 스캔별 점수·심각도 개수(최근 ${TREND_LIMIT}개, 오래된 순)와 가장 최근 스캔·직전 스캔의 규칙별 취약점 수(AI 오탐 판정·오탐 신고 제외)를 돌려준다. 다른 사용자의 프로젝트는 404.`,
         security: bearerAuth,
         params: idParam('projectId'),
         response: {
