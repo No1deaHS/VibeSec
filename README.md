@@ -24,8 +24,9 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 | 추천 코드 재검사 | 추천 코드를 원래 자리에 끼워 넣고 같은 규칙으로 다시 분석 — 파일이 깨지거나 같은 취약점이 남으면 이유를 알려 1회 재요청, 그래도 남으면 채택 불가(INVALID) |
 | 바이브 코딩 스택 규칙 | 브라우저 번들에 들어가는 서버 키(`NEXT_PUBLIC_`·`VITE_` 비밀 키, `dangerouslyAllowBrowser`), Supabase RLS 미설정·`using (true)`, Firebase `if true`·테스트 모드 규칙 |
 | 의존성 점검 | package.json 직접 의존성의 알려진 취약 버전(OSV.dev), npm 에 없는 패키지(AI 가 지어낸 이름)·갓 올라온 저인기 패키지(슬롭스쿼팅). package-lock.json 은 브라우저에서 설치 버전만 남겨 올림 |
+| GitHub PR 스캔·코멘트 | GitHub App 을 설치·연결한 저장소에서 PR 이 열리거나 커밋이 추가되면 Webhook(서명 검증·Delivery ID 중복 제거) → 워커가 설치 토큰으로 **바뀐 파일만** 내려받아 스캔 → 보안 점수·심각도별 개수·주요 취약점·결과 링크를 PR 코멘트로 작성, 다음 커밋부터는 같은 코멘트를 갱신. 결과는 연결한 사용자의 스캔·저장소 이름 프로젝트로 저장 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)) |
 
-미구현: GitHub OAuth·Webhook·PR 스캔/코멘트 (공개 주소가 필요하므로 배포 이후).
+미구현: GitHub OAuth 로그인·push(브랜치) 스캔·줄 단위 리뷰 주석 (아래 향후 과제).
 
 ---
 
@@ -37,6 +38,9 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
                                                             ▼
                                      PostgreSQL ◀── 스캔 워커 (BullMQ) ◀── Redis 큐
                                                      AST 분석 → AI 검증 → 점수
+
+GitHub ──Webhook──▶ API: 서명 검증 → webhook_events 기록 → 큐 → 202
+                    워커: PR 의 바뀐 파일 내려받기 → 위 스캔 → PR 코멘트 작성·갱신
 ```
 
 운영 배포에서는 Caddy 가 HTTPS 를 받아 `/api/*`·`/docs` 는 API 로, 나머지 페이지는 Next.js 로 보냅니다 ([docs/DEPLOY.md](docs/DEPLOY.md)).
@@ -45,7 +49,8 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 |---|---|
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts` — Express `req.*`, Fetch API 요청 본문 `await req.json()`·`formData()`·`text()`, Next.js page·layout·route 의 동적 경로 `params`·page 의 `searchParams`·서버 액션(`'use server'`) 인자, `location` 등), 시크릿 패턴(`secrets.ts`), Supabase·Firebase·공개 환경 변수(`baas.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 추천 코드 재검사(`suggestion-check.ts`), 의존성 점검(`dependencies.ts`), 점수 |
-| `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 (+ `/health`) |
+| `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 + GitHub 연동 6개 (+ `/health`) |
+| `backend/src/github` | GitHub App: API 클라이언트(App JWT·설치 토큰, `client.ts`), Webhook 서명 검증·이벤트 해석(`webhook.ts`), PR 파일 내려받기·스캔·코멘트(`pr-scan.ts`, `comment.ts`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 276건) |
 | `frontend/src` | Next.js App Router 화면 |
@@ -81,7 +86,7 @@ npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프�
 
 프로덕션: `npm run build` 후 `npm start` / `npm run start:worker`. 프런트엔드의 `/api/v1` 프록시 주소는 **빌드 시점**의 `BACKEND_URL` 로, canonical·`sitemap.xml`·`robots.txt` 에 쓰는 공개 주소는 **빌드 시점**의 `NEXT_PUBLIC_SITE_URL` 로 정해집니다.
 
-**운영 배포 (가상 서버 한 대)**: `docker-compose.prod.yml` 로 Caddy(HTTPS 자동 발급)·web·api·worker·PostgreSQL·Redis 를 함께 띄웁니다. 외부에는 Caddy 의 80·443 만 열립니다. 서버 준비부터 첫 배포·업데이트·롤백·백업 복구·점검 목록까지 [docs/DEPLOY.md](docs/DEPLOY.md) 의 명령을 순서대로 실행하면 됩니다 (PC 의 Docker Desktop 으로 `https://localhost` 에서 같은 구성을 미리 확인하는 방법 포함).
+**운영 배포 (가상 서버 한 대)**: `docker-compose.prod.yml` 로 Caddy(HTTPS 자동 발급)·web·api·worker·PostgreSQL·Redis 를 함께 띄웁니다. 외부에는 Caddy 의 80·443 만 열립니다. 서버 준비부터 첫 배포·업데이트·롤백·백업 복구·점검 목록까지 [docs/DEPLOY.md](docs/DEPLOY.md) 의 명령을 순서대로 실행하면 됩니다 (PC 의 Docker Desktop 으로 `https://localhost` 에서 같은 구성을 미리 확인하는 방법 포함). GitHub App 만들기·서버 설정·PR 코멘트 점검은 [docs/GITHUB_APP.md](docs/GITHUB_APP.md) (GitHub App 값 네 개를 비워 두면 GitHub 연동만 꺼집니다).
 
 보안 가이드(`/rules`)는 백엔드 규칙에서 생성한 `frontend/src/generated/rules.json` 으로 빌드 때 HTML 을 만듭니다. 규칙을 바꾸면 `cd backend && npm run export:rules` 로 다시 생성하세요 (최신이 아니면 백엔드 테스트가 실패합니다).
 
@@ -122,12 +127,23 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | GET | `/projects/{projectId}` | 점수 추이·직전 대비 규칙별 변화 | JWT |
 | GET | `/scans/{scanId}/report` | 보고서 첨부 파일 (`format=html`(기본)·`sarif`). 완료 전이면 **409** | JWT |
 
+**GitHub 연동 API (6개)** — 서버에 GitHub App 이 설정되지 않으면 404 (목록 조회만 `enabled: false`)
+
+| Method | Path | 기능 | 인증 |
+|---|---|---|---|
+| POST | `/webhooks/github` | GitHub Webhook 수신. 서명이 틀리면 **401**, 처리할 이벤트는 큐에 넣고 **202**, 이미 받은 Delivery ID 는 **200**(DUPLICATE) | 서명 |
+| POST | `/github/link-state` | 15분짜리 일회용 state 를 붙인 App 설치 링크 발급 → **201** | JWT |
+| POST | `/github/installations` | Setup URL 로 돌아온 `installationId`·`state` 로 설치를 내 계정에 연결 (state 검증·GitHub 에서 설치 확인) → **201**. 다른 계정에 연결된 설치·연결 버튼 전에 있던 설치는 **409** | JWT |
+| GET | `/github/installations` | 연결한 설치와 저장소 목록 (GitHub 에서 바로 조회) | JWT |
+| PATCH | `/github/installations/{installationId}` | 설치별 PR 스캔의 `aiAnalysis`·`dependencyCheck` | JWT |
+| DELETE | `/github/installations/{installationId}` | 연결 해제 → **204** (지난 스캔 결과는 남음) | JWT |
+
 기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트)·`aiAnalysis`·`dependencyCheck`(외부 전송 선택, 기본 true), `GET /scans` 에 `projectId` 필터, 스캔 응답에 `aiEnabled`·`dependencyCheck`, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전). AI 검증을 끈 스캔의 추천 재생성은 **409**.
 
 **공통 규칙**
 - 경로는 복수 명사, 상태 변경은 `PATCH`, JSON 필드는 camelCase, 시간은 ISO-8601(UTC)
 - 성공 `{ "data": … }` / 목록 `{ "data": [ … ], "meta": { "page", "size", "total" } }`
-- 실패 `{ "error": { "code", "message" } }` — `VALIDATION_ERROR` 400 · `UNAUTHORIZED` 401 · `NOT_FOUND` 404 · `CONFLICT` 409 · `PAYLOAD_TOO_LARGE` 413 · `RATE_LIMITED` 429 · `INTERNAL_ERROR` 500
+- 실패 `{ "error": { "code", "message" } }` — `VALIDATION_ERROR` 400 · `UNAUTHORIZED` 401 · `NOT_FOUND` 404 · `CONFLICT` 409 · `PAYLOAD_TOO_LARGE` 413 · `RATE_LIMITED` 429 · `INTERNAL_ERROR` 500 · `UPSTREAM_ERROR` 502 (GitHub 등 외부 서비스 오류)
 - 비동기: 오래 걸리는 작업은 `202` + `Location` + `{ "data": { "id", "status": "QUEUED" } }` → `GET` 폴링. 상태는 `QUEUED → RUNNING → COMPLETED | FAILED`
 - 다른 사용자의 리소스는 존재 여부를 숨기기 위해 404 로 응답
 
@@ -150,9 +166,19 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | `refresh_tokens` | Refresh Token 해시(원문 미저장)·로그인 묶음(family)·교체·폐기 기록. 만료 하루 뒤 정리 |
 | `projects` | 같은 코드베이스의 스캔 묶음 (`scans.project_id`). 이름은 사용자별로 대소문자 무시 고유 |
 
+GitHub 연동에서 추가한 테이블 (`008_github_app.sql`):
+
+| 테이블 | 존재 이유 |
+|---|---|
+| `webhook_events` | Webhook 수신 기록 — Delivery ID(기본 키)로 같은 전달을 한 번만 처리. 워커가 쓰는 필드만 저장(원문 전체 아님), 처리 결과(PROCESSED·IGNORED·FAILED)와 사유. 30일 뒤 정리 |
+| `github_installations` | VibeSec 사용자에 연결한 App 설치 (설치 하나 = 사용자 한 명), 설치별 AI 검증·의존성 점검 선택 |
+| `github_link_states` | 설치 연결 요청의 일회용 state (SHA-256 해시만, 15분) |
+| `github_pull_requests` | PR 별 마지막 커밋과 우리 코멘트 ID — 늦게 끝난 이전 커밋 결과가 코멘트를 덮어쓰지 않게, 코멘트를 하나로 유지 |
+| `github_pull_scans` | PR 스캔의 출처 (설치·저장소·PR·커밋) |
+
 추가 컬럼: `scans.ai_enabled`·`scans.dependency_check`(외부 전송 선택), `vulnerabilities.ai_input_hash`(AI 판정 재사용 키 — 코드 원문이 아닌 SHA-256, 같은 사용자 안에서만 재사용).
 
-탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `007_dependency_check.sql` (서버·워커 시작 시 자동 적용)
+탐지 규칙은 런타임에 바뀌지 않으므로 테이블 대신 코드 상수(`backend/src/scanner/rules.ts`)로 관리합니다. 스키마: `backend/migrations/001_init.sql` ~ `008_github_app.sql` (서버·워커 시작 시 자동 적용)
 
 ---
 
@@ -267,7 +293,9 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 - **Terraform·HCL 변수 참조를 시크릿으로 잡는 정적 오탐**: `private_key = var.tls_private_key` 처럼 값이 리터럴이 아닌 변수 참조(`var.`·`local.`·`module.` 등)도 VS-SECRET 으로 탐지합니다 (외부 검증 `iacLeakedKeyChallenge_1.tf:170`). 리터럴 값만 시크릿으로 보도록 고치고 벤치마크에 안전 사례를 추가할 예정입니다.
 - **AI 의 시크릿 판정을 보수적으로**: 외부 검증에서 데모·시드 자격 증명 13건이 "교육용 앱의 공개 데모 데이터"라는 이유로 REJECTED 되었습니다. 일반 서비스 코드에서도 같은 이유로 걸러질 수 있으므로, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)과 일반 서비스 코드의 하드코딩 비밀번호는 "데모·예시"라는 이유만으로 REJECTED 하지 못하게 할 예정입니다 (프롬프트 지침 또는 판정 후 규칙). 테스트 파일·명확한 플레이스홀더(`changeme`·`xxx` 등)는 지금처럼 거릅니다. 일반 서비스 코드처럼 보이는 seed 비밀번호 사례로 바꾸기 전후 판정을 비교합니다 (실제 API 호출 필요).
 - **배포 자동화(CI/CD)**: 지금은 서버에서 `git pull` → `docker compose up -d --build` 를 직접 실행합니다 ([docs/DEPLOY.md](docs/DEPLOY.md)). 다음 단계로 GitHub Actions 에서 이미지를 빌드해 레지스트리에 올리고 서버가 받아 교체하게 할 예정입니다. 그러면 서버에서 빌드하지 않아 메모리 부담도 없어집니다.
-- **GitHub 연동**: GitHub OAuth 로그인, Webhook·PR 스캔·코멘트 (공개 주소가 생겼으므로 이어서 진행).
+- **GitHub 연동 다음 단계**: PR 스캔·요약 코멘트까지 구현했습니다 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)). 이어서 GitHub OAuth 로그인(지금은 이메일 가입만), push(브랜치) 이벤트 스캔(지금은 PR 만), Check Runs·코드 줄 단위 리뷰 주석(지금은 PR 당 요약 코멘트 하나), SARIF 를 GitHub Code Scanning 에 자동 업로드(지금은 보고서로 SARIF 를 내려받아 직접 올림)를 할 예정입니다.
+- **설치 연결 확인 강화**: Setup URL 의 `installation_id` 는 위조할 수 있어 지금은 일회용 state·GitHub 에서 설치 확인·"연결 버튼을 누른 뒤 설치된 것만"·"먼저 연결한 계정만"으로 막습니다. GitHub 가 권하는 방법(설치한 사람의 user access token 으로 그 설치에 접근할 수 있는지 확인)은 OAuth 가 필요해 OAuth 로그인과 함께 넣을 예정입니다. 그러면 조직 소유자가 나중에 승인한 설치도 연결할 수 있습니다.
+- **PR 스캔의 전체 맥락**: 바뀐 파일만 내려받으므로 바뀌지 않은 파일에 있는 설정(예: 다른 마이그레이션에서 켠 RLS)을 함께 보지 못합니다. 필요한 관련 파일만 더 내려받는 방식을 성능과 함께 검토합니다. 탐지 규칙 자체의 변경은 이번 연동에 포함하지 않았습니다.
 - **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
 - **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
 - **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
@@ -292,6 +320,8 @@ npm run lint && npm run typecheck
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증·의존성 점검 선택, 권한(404)·검증·413·429, 보안 헤더(정상·401·404 응답과 `/docs`, 운영 HSTS)
 - `frontend/src/lib/security-headers.test.ts`: 페이지 보안 헤더(CSP·X-Frame-Options·X-Content-Type-Options·Referrer-Policy·Permissions-Policy) 설정
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
+- `test/github.test.ts`: 가짜 GitHub 서버(`test/fake-github.ts`, App JWT 를 공개 키로 검증·저장소로 좁힌 설치 토큰 확인) + 실제 워커로 Webhook 서명 401·Delivery 중복 200·실패 전달 재처리, 설치 연결(state 검증·위조 방지 409·다른 계정 409), PR 스캔(삭제·미지원·큰 파일 처리, 포크 PR)과 코멘트 작성·갱신·숨은 표식으로 찾기·이전 커밋 결과로 덮어쓰지 않기, 다른 사용자 404, 설치 삭제 정리, 시간당 한도
+- `frontend/src/lib/github-setup.test.ts`: GitHub Setup URL 쿼리(설치·승인 대기·저장소 변경·잘못된 값) 해석
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
 
@@ -323,3 +353,4 @@ npm run lint && npm run typecheck
 - AI 판정 재사용은 같은 사용자의 스캔 사이에서만 한다 (다른 사용자의 코드에 대한 AI 설명이 섞이지 않게)
 - SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
 - 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)
+- GitHub 연동: Webhook 은 받은 바이트 그대로 HMAC-SHA256 을 상수 시간 비교, App private key·Webhook secret 은 서버 `.env.production` 에만 두고 로그에 남기지 않음, 설치 토큰은 PR 마다 그 저장소·최소 권한(contents 읽기·pull_requests 쓰기)으로 좁혀 받음, PR 코드는 실행하지 않고 정적 분석만(포크 PR 포함), PR 코멘트에는 코드 없이 점수·개수·규칙·위치만, 사용자당 시간당 PR 스캔 한도. 자세한 내용은 [docs/GITHUB_APP.md](docs/GITHUB_APP.md) 11장
