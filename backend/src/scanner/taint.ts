@@ -352,23 +352,23 @@ function unwrap(path: AnyPath): AnyPath {
 
 /** 파일마다 찾은 프레임워크 입력 출처 (analyzer 가 파일 경로·'use server' 지시문으로 판단해 넘긴다) */
 export interface FrameworkSources {
-  /** 값 전체가 사용자 입력인 매개변수: 서버 액션의 인자, page 의 ({ searchParams }) */
+  /** 값 전체가 사용자 입력인 매개변수: 서버 액션의 인자, page 의 ({ searchParams, params }) */
   params: Set<t.Node>;
-  /** .searchParams 가 사용자 입력인 page props 매개변수: (props) => props.searchParams */
-  pageProps: Set<t.Node>;
+  /** 일부 속성만 사용자 입력인 매개변수와 그 속성: (props) => props.searchParams, (req, context) => context.params */
+  props: Map<t.Node, Set<string>>;
 }
 
 export class TaintTracker {
   private readonly cache = new WeakMap<t.Node, boolean>();
 
-  constructor(private readonly sources: FrameworkSources = { params: new Set(), pageProps: new Set() }) {}
+  constructor(private readonly sources: FrameworkSources = { params: new Set(), props: new Map() }) {}
 
-  /** req.query.x 같은 요청 출처이거나, page props 의 searchParams (props.searchParams.q) */
+  /** req.query.x 같은 요청 출처이거나, page·route 매개변수의 입력 속성 (props.searchParams.q·context.params.id) */
   private isSource(path: AnyPath, chain: string[]): boolean {
     if (isSourceChain(chain)) return true;
     const [root, second] = chain;
-    const binding = root && second === 'searchParams' ? path.scope.getBinding(root) : undefined;
-    return !!binding && this.sources.pageProps.has(binding.identifier);
+    const binding = root && second ? path.scope.getBinding(root) : undefined;
+    return !!binding && !!second && !!this.sources.props.get(binding.identifier)?.has(second);
   }
 
   isTainted(path: AnyPath | null | undefined): boolean {
@@ -670,17 +670,17 @@ export interface GuardContext {
   /** 사용자 입력이 섞이지 않고 같은 함수 안에서 바뀌지 않는 고정 목록인지 */
   isTrustedList: (node: t.Node) => boolean;
   /**
-   * 이름으로 판단하는 검사 함수(isAllowedHost)를 믿을지. 없으면 이름만으로 믿는다.
-   * 리다이렉트는 같은 파일에 정의한 함수만 믿는다: 가져온 함수(security.isRedirectAllowed)는 구현을 볼 수 없고,
+   * 이름으로 판단하는 검사 함수(isAllowedHost)를 믿을지. 같은 파일에 정의한 함수만 믿는다:
+   * 다른 모듈에서 가져온 함수(security.isRedirectAllowed)는 구현을 볼 수 없고,
    * 허용 목록이라면서 부분 문자열만 보는 구현이 흔하다 (Juice Shop 리다이렉트 챌린지).
    */
-  trustsNamedCheck?: (callee: t.Node) => boolean;
+  trustsNamedCheck: (callee: t.Node) => boolean;
 }
 
 /**
  * 허용 목록 검사 호출의 방향 (경로·URL·리다이렉트 검증이 함께 쓴다).
- * - 이름에 allow·whitelist·trusted 가 든 함수(isAllowedHost(x)): 참이면 안전
- * - disallow·untrusted 처럼 뜻이 반대인 이름(isDisallowedHost(x)): 참이면 위험, 즉 거짓이면 안전
+ * - 이름에 allow·whitelist·trusted 가 든 함수(isAllowedHost(x)): 참이면 안전 (같은 파일에 정의한 함수만, trustsNamedCheck)
+ * - disallow·untrusted 처럼 뜻이 반대인 이름(isDisallowedHost(x)): 참이면 위험, 즉 거짓이면 안전 (같은 조건)
  * - LIST.includes(x)·has·some·every: LIST 가 고정 목록일 때만 참이면 안전 (body.allowlist 등은 제외)
  * isString·isValidUrl·checkPath 처럼 형식만 보는 함수는 is·validate·check 로 시작해도 검증으로 보지 않는다.
  */
@@ -694,7 +694,7 @@ export function allowlistCallPolarity(node: t.Node, ctx: GuardContext): Polarity
       callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee.object : null;
     return list && ctx.isTrustedList(list) ? 'safe-if-true' : null;
   }
-  if (ctx.trustsNamedCheck && !ctx.trustsNamedCheck(callee)) return null;
+  if (!ctx.trustsNamedCheck(callee)) return null;
   if (DENYLIST_NAME.test(name)) return 'safe-if-false';
   return ALLOWLIST_NAME.test(name) ? 'safe-if-true' : null;
 }
@@ -772,8 +772,8 @@ export interface ConditionalGuard {
    * 우회되는 곳. startsWith('https://고정 출처/') 만 인정한다.
    */
   shapeChecks: 'any' | 'fixed-origin';
-  /** at 위치에서 본 이름 기반 검사 함수를 믿을지 (GuardContext.trustsNamedCheck 와 같음, 없으면 믿는다) */
-  trustsNamedCheck?: (at: AnyPath, callee: t.Node) => boolean;
+  /** at 위치에서 본 이름 기반 검사 함수를 믿을지 (GuardContext.trustsNamedCheck 와 같음) */
+  trustsNamedCheck: (at: AnyPath, callee: t.Node) => boolean;
 }
 
 /**
@@ -794,11 +794,10 @@ export function isGuardedConditional(rawPath: AnyPath | null | undefined, guard:
   }
   if (node.type !== 'ConditionalExpression') return false;
   // 삼항식은 어느 값을 검사했는지 따지지 않고, 검사 호출과 갈래의 방향만 본다
-  const trusts = guard.trustsNamedCheck;
   const ctx: GuardContext = {
     isSubject: () => true,
     isTrustedList: (list) => guard.isTrustedList(path, list),
-    trustsNamedCheck: trusts && ((callee) => trusts(path, callee)),
+    trustsNamedCheck: (callee) => guard.trustsNamedCheck(path, callee),
   };
   const leaf = (p: AnyPath): Polarity | null => {
     const n = p.node as t.Node;

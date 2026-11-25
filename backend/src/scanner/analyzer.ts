@@ -585,7 +585,11 @@ function pathGuardPolarity(
       return 'safe-if-false';
     }
   }
-  return allowlistCallPolarity(node, { isSubject, isTrustedList });
+  return allowlistCallPolarity(node, {
+    isSubject,
+    isTrustedList,
+    trustsNamedCheck: (callee) => isLocalFunction(scope, callee),
+  });
 }
 
 /** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
@@ -698,7 +702,7 @@ function urlGuardPolarity(
   keys: Set<string>,
   isTrustedList: (n: t.Node) => boolean,
   isStable: (n: t.Node, key: string) => boolean,
-  trustsNamedCheck?: (callee: t.Node) => boolean,
+  trustsNamedCheck: (callee: t.Node) => boolean,
 ): Polarity | null {
   if (node.type === 'UnaryExpression' && node.operator === '!') {
     return flip(urlGuardPolarity(node.argument, keys, isTrustedList, isStable, trustsNamedCheck));
@@ -720,24 +724,21 @@ function urlGuardPolarity(
 }
 
 /** 서버 요청 지점이 같은 URL 에 대한 if 문 검증(허용 목록 등)으로 보호되는지 */
-function isUrlGuarded(
-  sink: AnyPath,
-  url: AnyPath,
-  isTrustedList: (n: t.Node) => boolean,
-  trustsNamedCheck?: (callee: t.Node) => boolean,
-): boolean {
+function isUrlGuarded(sink: AnyPath, url: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
   const keys = targetUrlKeys(url);
   const isStable = (n: t.Node, key: string) => !reassignedBetween(sink, key, n.end ?? 0);
+  const trustsNamedCheck = (callee: t.Node) => isLocalFunction(sink.scope, callee);
   return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys, isTrustedList, isStable, trustsNamedCheck));
 }
 
 /**
  * 같은 파일에 정의한 함수인지 (function isAllowed() {}·const isAllowed = () => …).
  * 다른 모듈에서 가져온 검사 함수(security.isRedirectAllowed)는 구현을 볼 수 없어 이름만으로 믿지 않는다.
+ * 경로·URL·리다이렉트 검증 모두 이 기준으로 이름 기반 검사 함수를 믿는다.
  */
-function isLocalFunction(at: AnyPath, callee: t.Node): boolean {
+function isLocalFunction(scope: AnyPath['scope'], callee: t.Node): boolean {
   if (callee.type !== 'Identifier') return false;
-  const binding = at.scope.getBinding(callee.name);
+  const binding = scope.getBinding(callee.name);
   if (binding?.kind === 'hoisted') return true;
   const init = binding?.kind === 'const' && binding.path.isVariableDeclarator() ? binding.path.node.init : null;
   return init?.type === 'ArrowFunctionExpression' || init?.type === 'FunctionExpression';
@@ -1320,14 +1321,11 @@ class FileAnalyzer {
     isTrustedList: (at, node) => this.isTrustedList(at, node),
     isTainted: (path) => this.tainted(path),
     shapeChecks: 'any',
+    trustsNamedCheck: (at, callee) => isLocalFunction(at.scope, callee),
   };
 
   /** 리다이렉트 목적지 검증: x.startsWith('/') 같은 모양 검사는 /\evil.com 으로 우회되어 고정 출처 접두어만 인정 */
-  private readonly redirectGuards: ConditionalGuard = {
-    ...this.guards,
-    shapeChecks: 'fixed-origin',
-    trustsNamedCheck: isLocalFunction,
-  };
+  private readonly redirectGuards: ConditionalGuard = { ...this.guards, shapeChecks: 'fixed-origin' };
 
   private hasFixedOrigin(path: AnyPath): boolean {
     const segments = stringSegments(path);
@@ -1634,15 +1632,7 @@ class FileAnalyzer {
     if (relative) return this.isSafeRelativePath(relative);
     if (isGuardedConditional(path, this.redirectGuards)) return true;
     // if (!ALLOWED.includes(next)) return res.redirect('/'); 처럼 같은 값을 if 문으로 검증 (SSRF 와 같은 기준)
-    if (
-      isUrlGuarded(
-        path,
-        path,
-        (n) => this.isTrustedList(path, n),
-        (callee) => isLocalFunction(path, callee),
-      )
-    )
-      return true;
+    if (isUrlGuarded(path, path, (n) => this.isTrustedList(path, n))) return true;
     const segments = stringSegments(path);
     if (!segments) return false;
     const prefix = leadingStatic(segments);
@@ -1973,13 +1963,16 @@ export function analyzeSource(
     secretLines,
     namedSecrets,
     SERVER_PATH.test(path),
-    NEXT_PAGE.test(path),
+    (NEXT_APP_FILE.exec(path)?.[3] as NextAppFile | undefined) ?? null,
   );
   return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
 }
 
-/** Next.js App Router 의 page 파일 (app/…/page.tsx): 기본 export 함수가 searchParams prop 을 받는다 */
-const NEXT_PAGE = /(^|[\\/])app[\\/](.+[\\/])?page\.[cm]?[jt]sx?$/;
+/** Next.js App Router 의 page·layout·route 파일: 동적 경로 params 를 받는다 (page 는 searchParams 도) */
+const NEXT_APP_FILE = /(^|[\\/])app[\\/](.+[\\/])?(page|layout|route)\.[cm]?[jt]sx?$/;
+type NextAppFile = 'page' | 'layout' | 'route';
+/** Route Handler 로 export 하는 HTTP 메서드 함수 이름 */
+const ROUTE_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
 const hasUseServer = (directives: t.Directive[]) => directives.some((d) => d.value.value === 'use server');
 
@@ -2001,11 +1994,22 @@ function patternIdentifiers(node: t.Node | null | undefined, out: Set<t.Node>): 
  * - 서버 액션: 'use server' 파일에서 export 한 함수, 본문에 'use server' 가 있는 함수.
  *   브라우저가 인자를 정해 직접 호출하므로 FormData 뿐 아니라 모든 인자가 사용자 입력이다.
  */
-function nextjsSources(ast: t.File, code: string, isPage: boolean): FrameworkSources {
-  const sources: FrameworkSources = { params: new Set(), pageProps: new Set() };
-  if (!isPage && !code.includes('use server')) return sources;
+function nextjsSources(ast: t.File, code: string, appFile: NextAppFile | null): FrameworkSources {
+  const sources: FrameworkSources = { params: new Set(), props: new Map() };
+  if (!appFile && !code.includes('use server')) return sources;
   const serverFile = hasUseServer(ast.program.directives);
   const pageFunctions = new Set<t.Node>();
+  // props 매개변수에서 입력인 속성을 표시한다: ({ params }) 의 params 는 값 전체, (props) 는 props.params 만
+  const markProps = (param: t.Node | undefined, keys: string[]) => {
+    const target = param?.type === 'AssignmentPattern' ? param.left : param;
+    if (target?.type === 'Identifier') sources.props.set(target, new Set(keys));
+    if (target?.type !== 'ObjectPattern') return;
+    for (const prop of target.properties) {
+      const key =
+        prop.type === 'ObjectProperty' && !prop.computed && prop.key.type === 'Identifier' ? prop.key.name : '';
+      if (keys.includes(key)) patternIdentifiers((prop as t.ObjectProperty).value, sources.params);
+    }
+  };
   traverse(ast, {
     ExportDefaultDeclaration(path) {
       const decl = path.node.declaration;
@@ -2027,16 +2031,22 @@ function nextjsSources(ast: t.File, code: string, isPage: boolean): FrameworkSou
       const inlineAction = fn.body.type === 'BlockStatement' && hasUseServer(fn.body.directives);
       if (inlineAction || (serverFile && exported))
         for (const param of fn.params) patternIdentifiers(param, sources.params);
-      const metadata = fn.type === 'FunctionDeclaration' && fn.id?.name === 'generateMetadata' && exported;
-      if (!isPage || (!pageFunctions.has(fn) && !metadata)) return;
-      const first = fn.params[0]?.type === 'AssignmentPattern' ? fn.params[0].left : fn.params[0];
-      if (first?.type === 'Identifier') sources.pageProps.add(first);
-      if (first?.type !== 'ObjectPattern') return;
-      for (const prop of first.properties) {
-        const key =
-          prop.type === 'ObjectProperty' && !prop.computed && prop.key.type === 'Identifier' ? prop.key.name : '';
-        if (key === 'searchParams') patternIdentifiers((prop as t.ObjectProperty).value, sources.params);
+      const declarator = path.parentPath?.isVariableDeclarator()
+        ? (path.parentPath.node as t.VariableDeclarator)
+        : null;
+      const name =
+        fn.type === 'FunctionDeclaration'
+          ? fn.id?.name
+          : declarator?.id.type === 'Identifier'
+            ? declarator.id.name
+            : '';
+      // Route Handler: export async function GET(request, { params }) — 두 번째 인자의 params
+      if (appFile === 'route') {
+        if (exported && ROUTE_METHODS.has(name ?? '')) markProps(fn.params[1], ['params']);
+        return;
       }
+      if (!appFile || (!pageFunctions.has(fn) && !(name === 'generateMetadata' && exported))) return;
+      markProps(fn.params[0], appFile === 'page' ? ['searchParams', 'params'] : ['params']);
     },
   });
   return sources;
@@ -2049,7 +2059,7 @@ function analyzeScript(
   secretLines: Set<number>,
   namedSecrets: boolean,
   serverOnly = false,
-  nextPage = false,
+  appFile: NextAppFile | null = null,
 ): AnalysisResult {
   let ast: t.File;
   try {
@@ -2058,7 +2068,7 @@ function analyzeScript(
     return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
   try {
-    const sources = nextjsSources(ast, code, nextPage);
+    const sources = nextjsSources(ast, code, appFile);
     const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets, serverOnly, sources);
     traverse(ast, {
       MemberExpression: (p) => analyzer.memberExpression(p as AnyPath),

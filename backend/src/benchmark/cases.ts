@@ -15,7 +15,9 @@
  *   Response.redirect·next/navigation redirect() (취약 7 + 안전 6)
  * + 리다이렉트 if 문 검증(다른 모듈의 검사 함수는 이름만으로 믿지 않음), Next.js 입력 출처(page searchParams·서버 액션 인자),
  *   검사 뒤 재대입 (취약 8 + 안전 4)
- *   = 268 케이스.
+ * + 이름 기반 검사 함수는 같은 파일 정의만 믿음(가져온 함수 취약 2·같은 파일 함수 선언 안전 1),
+ *   Next.js 동적 경로 params(page·layout·route, 취약 4 + 안전 1)
+ *   = 276 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2610,7 +2612,8 @@ export async function POST(req: Request) {
     10,
     'app/api/fetch-preview/route.ts',
     `
-import { isDisallowedHost } from '@/lib/net';
+const BLOCKED_HOSTS = new Set(['localhost', '127.0.0.1', '169.254.169.254', 'metadata.google.internal']);
+const isDisallowedHost = (host: string) => BLOCKED_HOSTS.has(host) || host.endsWith('.internal');
 
 export async function POST(req: Request) {
   const { url } = await req.json();
@@ -2980,5 +2983,120 @@ app.get('/docs', (req, res) => {
   if (!DOCS.includes(req.query.file)) return res.sendStatus(404);
   res.send(fs.readFileSync(path.join(__dirname, 'docs', req.query.file)));
 });`,
+  ),
+
+  // ── 이름 기반 검사 함수는 같은 파일에 정의한 것만 믿는다 (SSRF·경로·리다이렉트 공통) ──
+  // 다른 모듈에서 가져온 검사 함수는 구현을 볼 수 없어 이름(allow·disallow)이 있어도 검증으로 보지 않는다
+  v(
+    'VS-SSRF',
+    15,
+    'app/api/fetch-preview/route.ts',
+    `
+import { isDisallowedHost } from '@/lib/net';
+
+export async function POST(req: Request) {
+  const { url } = await req.json();
+  const target = new URL(url);
+  if (target.protocol !== 'https:' || isDisallowedHost(target.hostname)) {
+    return Response.json({ error: '허용되지 않은 주소' }, { status: 400 });
+  }
+  const res = await fetch(target);
+  return new Response(res.body);
+}`,
+  ),
+  v(
+    'VS-PATH',
+    14,
+    'routes/download.js',
+    `
+const { isAllowedFile } = require('../lib/files');
+app.get('/download', (req, res) => {
+  if (!isAllowedFile(req.query.name)) return res.sendStatus(404);
+  res.sendFile(path.join(__dirname, 'files', req.query.name));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    14,
+    'routes/download.js',
+    `
+const FILES = ['manual.pdf', 'license.txt'];
+function isAllowedFile(name) {
+  return FILES.includes(name);
+}
+app.get('/download', (req, res) => {
+  if (!isAllowedFile(req.query.name)) return res.sendStatus(404);
+  res.sendFile(path.join(__dirname, 'files', req.query.name));
+});`,
+  ),
+  // 동적 경로 params([name]·[host]·[tenant])는 URL 에서 오는 사용자 입력이다: page·layout·route, await·구조 분해·context.params
+  v(
+    'VS-PATH',
+    15,
+    'app/api/files/[name]/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+export async function GET(req: Request, { params }: { params: Promise<{ name: string }> }) {
+  const { name } = await params;
+  return new Response(await readFile(path.join(process.cwd(), 'uploads', name)));
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    16,
+    'app/status/[host]/page.tsx',
+    `
+export default async function StatusPage({ params }: { params: Promise<{ host: string }> }) {
+  const { host } = await params;
+  const res = await fetch(\`http://\${host}/health\`);
+  return <p>{res.ok ? '정상' : '오류'}</p>;
+}`,
+  ),
+  v(
+    'VS-PATH',
+    16,
+    'app/[tenant]/layout.tsx',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+export default async function TenantLayout({ children, params }) {
+  const { tenant } = await params;
+  const css = await readFile(path.join(process.cwd(), 'themes', \`\${tenant}.css\`), 'utf8');
+  return (
+    <>
+      <style>{css}</style>
+      {children}
+    </>
+  );
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    17,
+    'app/api/regions/[region]/route.ts',
+    `
+export async function GET(req: Request, context: { params: Promise<{ region: string }> }) {
+  const { region } = await context.params;
+  return fetch(\`https://\${region}.api.example.com/v1/status\`);
+}`,
+  ),
+  s(
+    'VS-PATH',
+    15,
+    'app/api/files/[name]/route.ts',
+    `
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const FILES = ['manual.pdf', 'license.txt'];
+
+export async function GET(req: Request, { params }: { params: Promise<{ name: string }> }) {
+  const { name } = await params;
+  if (!FILES.includes(name)) return new Response('Not found', { status: 404 });
+  return new Response(await readFile(path.join(process.cwd(), 'files', name)));
+}`,
   ),
 ];

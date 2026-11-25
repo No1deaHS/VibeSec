@@ -305,9 +305,14 @@ describe('Fetch API 요청 본문 출처 (Next.js Route Handler·SvelteKit·Hono
     expect(route(reassigned)).toEqual(['VS-SSRF:HIGH']);
     const host = "const HOST = 'hooks.slack.com';";
     expect(route('if (!HOST.includes(new URL(body.url).hostname)) return;', host)).toEqual(['VS-SSRF:HIGH']);
-    // 이름에 allow·whitelist·trusted 가 든 검사 함수, 다른 모듈에서 가져온 고정 목록은 검증으로 본다
-    expect(route('if (!isAllowedHost(new URL(body.url).hostname)) return;')).toEqual([]);
-    expect(route('if (!isTrustedUrl(body.url)) return;')).toEqual([]);
+    // 같은 파일에 정의한, 이름에 allow·whitelist·trusted 가 든 검사 함수와 다른 모듈에서 가져온 고정 목록은 검증으로 본다
+    const localHost = "const isAllowedHost = (host) => ['api.example.com'].includes(host);";
+    expect(route('if (!isAllowedHost(new URL(body.url).hostname)) return;', localHost)).toEqual([]);
+    const localUrl = "function isTrustedUrl(url) { return url.startsWith('https://api.example.com/'); }";
+    expect(route('if (!isTrustedUrl(body.url)) return;', localUrl)).toEqual([]);
+    // 다른 모듈에서 가져온 검사 함수는 구현을 볼 수 없어 이름만으로 믿지 않는다
+    const importedCheck = "import { isAllowedHost } from '@/lib/security';";
+    expect(route('if (!isAllowedHost(new URL(body.url).hostname)) return;', importedCheck)).toEqual(['VS-SSRF:HIGH']);
     const imported = "import { ALLOWED_HOSTS } from '@/config';";
     expect(route('if (!ALLOWED_HOSTS.has(new URL(body.url).hostname)) return;', imported)).toEqual([]);
   });
@@ -344,7 +349,11 @@ describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', (
   it('경로·리다이렉트도 허용 목록 이름의 함수와 고정 const 목록만 검증으로 본다', () => {
     expect(readFile('if (!isValidFilename(name)) return;')).toEqual(['VS-PATH']);
     expect(readFile("let files = ['terms.pdf']; if (!files.includes(name)) return;")).toEqual(['VS-PATH']);
-    expect(readFile('if (!isAllowedFile(name)) return;')).toEqual([]);
+    const localFile = `${FILES}\nconst isAllowedFile = (name) => ALLOWED_FILES.includes(name);`;
+    expect(readFile('if (!isAllowedFile(name)) return;', localFile)).toEqual([]);
+    expect(readFile('if (!isAllowedFile(name)) return;', "import { isAllowedFile } from './files';")).toEqual([
+      'VS-PATH',
+    ]);
     expect(readFile('if (!ALLOWED_FILES.includes(name)) return;', FILES)).toEqual([]);
     expect(redirect("isValidUrl(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
     expect(redirect("req.body.allowed.includes(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
@@ -382,10 +391,15 @@ describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', (
   });
 
   it('뜻이 반대인 이름(isDisallowedHost)은 참이면 위험한 방향의 검증으로 본다', () => {
-    expect(fetchUrl('if (isDisallowedHost(u.hostname)) return;')).toEqual([]);
-    expect(fetchUrl("if (isDisallowedHost(u.hostname)) console.warn('차단 대상');")).toEqual(['VS-SSRF']);
-    expect(fetchUrl('if (!isDisallowedHost(u.hostname)) return;')).toEqual(['VS-SSRF']);
-    expect(readFile('if (isNotAllowedPath(name)) return;')).toEqual([]);
+    const deny = "const isDisallowedHost = (host) => ['localhost', '169.254.169.254'].includes(host);";
+    expect(fetchUrl('if (isDisallowedHost(u.hostname)) return;', deny)).toEqual([]);
+    expect(fetchUrl("if (isDisallowedHost(u.hostname)) console.warn('차단 대상');", deny)).toEqual(['VS-SSRF']);
+    expect(fetchUrl('if (!isDisallowedHost(u.hostname)) return;', deny)).toEqual(['VS-SSRF']);
+    // 가져온 함수는 이름만으로 믿지 않는다
+    const importedDeny = "import { isDisallowedHost } from '@/lib/net';";
+    expect(fetchUrl('if (isDisallowedHost(u.hostname)) return;', importedDeny)).toEqual(['VS-SSRF']);
+    const pathDeny = "function isNotAllowedPath(name) { return name.includes('..'); }";
+    expect(readFile('if (isNotAllowedPath(name)) return;', pathDeny)).toEqual([]);
     const localDeny = "function isDisallowedRedirect(value) { return !['/home'].includes(value); }";
     expect(redirect("isDisallowedRedirect(req.query.next) ? '/' : req.query.next", localDeny)).toEqual([]);
   });
@@ -665,6 +679,58 @@ describe('리다이렉트 if 문 검증·Next.js 입력 출처·검사 뒤 재�
       '  res.redirect(req.query.next);',
     );
     expect(redirect).toEqual(['VS-REDIRECT']);
+  });
+
+  it('page·layout·route 의 동적 경로 params (await·구조 분해·props.params·context.params)는 사용자 입력이다', () => {
+    const read = "  return fs.readFileSync('/d/' + name);";
+    expect(
+      rules(
+        'app/f/[name]/page.tsx',
+        "import fs from 'fs';",
+        'export default async function Page({ params }) {',
+        '  const { name } = await params;',
+        read,
+        '}',
+      ),
+    ).toEqual(['VS-PATH']);
+    expect(
+      rules(
+        'app/[name]/layout.tsx',
+        "import fs from 'fs';",
+        'export default async function Layout(props) {',
+        '  const { name } = await props.params;',
+        read,
+        '}',
+      ),
+    ).toEqual(['VS-PATH']);
+    const route = (...lines: string[]) => rules('app/api/x/[name]/route.ts', "import fs from 'fs';", ...lines);
+    expect(
+      route('export async function GET(req, { params }) {', '  const { name } = await params;', read, '}'),
+    ).toEqual(['VS-PATH']);
+    expect(
+      route(
+        'export const DELETE = async (req, context) => {',
+        '  const name = (await context.params).name;',
+        read,
+        '};',
+      ),
+    ).toEqual(['VS-PATH']);
+    // Next.js 14 처럼 Promise 가 아닌 params, 구조 분해한 경로 조각
+    expect(route('export function GET(req, { params: { name } }) {', read, '}')).toEqual(['VS-PATH']);
+    // HTTP 메서드가 아닌 함수, layout 의 searchParams(받지 않음), 다른 폴더의 파일은 출처가 아니다
+    expect(
+      route('export async function helper(req, { params }) {', '  const { name } = await params;', read, '}'),
+    ).toEqual([]);
+    expect(
+      rules(
+        'components/x/page.tsx',
+        "import fs from 'fs';",
+        'export default async function Page({ params }) {',
+        '  const { name } = await params;',
+        read,
+        '}',
+      ),
+    ).toEqual([]);
   });
 });
 
