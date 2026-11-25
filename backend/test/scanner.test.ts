@@ -348,8 +348,14 @@ describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', (
     expect(readFile('if (!ALLOWED_FILES.includes(name)) return;', FILES)).toEqual([]);
     expect(redirect("isValidUrl(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
     expect(redirect("req.body.allowed.includes(req.query.next) ? req.query.next : '/'")).toEqual(['VS-REDIRECT']);
-    expect(redirect("isAllowedRedirect(req.query.next) ? req.query.next : '/'")).toEqual([]);
+    const localCheck = `${PATHS}\nconst isAllowedRedirect = (value) => ALLOWED.includes(value);`;
+    expect(redirect("isAllowedRedirect(req.query.next) ? req.query.next : '/'", localCheck)).toEqual([]);
     expect(redirect("['/home', '/me'].includes(req.query.next) ? req.query.next : '/'")).toEqual([]);
+    // 리다이렉트는 다른 모듈에서 가져온 검사 함수를 이름만으로 믿지 않는다 (Juice Shop 의 isRedirectAllowed 는 부분 문자열 검사)
+    const imported = "import * as security from '../lib/insecurity';";
+    expect(redirect("security.isRedirectAllowed(req.query.next) ? req.query.next : '/'", imported)).toEqual([
+      'VS-REDIRECT',
+    ]);
   });
 
   it('조건식은 검증 방향과 반대 갈래를 본다: 검증이 참일 때 입력을 쓰고, 다른 갈래는 입력이 아니어야 한다', () => {
@@ -380,7 +386,8 @@ describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', (
     expect(fetchUrl("if (isDisallowedHost(u.hostname)) console.warn('차단 대상');")).toEqual(['VS-SSRF']);
     expect(fetchUrl('if (!isDisallowedHost(u.hostname)) return;')).toEqual(['VS-SSRF']);
     expect(readFile('if (isNotAllowedPath(name)) return;')).toEqual([]);
-    expect(redirect("isDisallowedRedirect(req.query.next) ? '/' : req.query.next")).toEqual([]);
+    const localDeny = "function isDisallowedRedirect(value) { return !['/home'].includes(value); }";
+    expect(redirect("isDisallowedRedirect(req.query.next) ? '/' : req.query.next", localDeny)).toEqual([]);
   });
 
   it('리다이렉트 목적지: 상태 코드가 앞이면 마지막 인자, 아니면 첫 인자. new URL(값, req.url) 은 값으로 판단한다', () => {
@@ -528,6 +535,136 @@ describe('검증 인식 후속 (new URL 기준 주소·멤버 식·모양 검사
     expect(page('redirect(next);')).toEqual(['VS-REDIRECT']);
     expect(page('permanentRedirect(next);')).toEqual(['VS-REDIRECT']);
     expect(page("redirect('/dashboard');")).toEqual([]);
+  });
+});
+
+describe('리다이렉트 if 문 검증·Next.js 입력 출처·검사 뒤 재대입', () => {
+  const rules = (path: string, ...lines: string[]) => [
+    ...new Set(analyzeSource(path, lines.join('\n'), 'typescript').findings.map((f) => f.ruleCode)),
+  ];
+  const ALLOWED = "const ALLOWED = ['/home', '/settings'];";
+  const login = (...body: string[]) =>
+    rules(
+      'routes/a.js',
+      ALLOWED,
+      "app.get('/l', (req, res) => {",
+      "  const next = String(req.query.next ?? '/');",
+      ...body,
+      '});',
+    );
+
+  it('리다이렉트도 if 문 검증을 인정한다: 벗어나면 돌아가야 하고, 경고만 찍거나 방향이 반대면 탐지한다', () => {
+    expect(login("  if (!ALLOWED.includes(next)) return res.redirect('/');", '  res.redirect(next);')).toEqual([]);
+    expect(
+      login("  if (!ALLOWED.includes(req.query.next)) return res.redirect('/');", '  res.redirect(req.query.next);'),
+    ).toEqual([]);
+    expect(
+      login("  if (!ALLOWED.includes(next)) console.warn('허용되지 않은 이동', next);", '  res.redirect(next);'),
+    ).toEqual(['VS-REDIRECT']);
+    expect(login("  if (ALLOWED.includes(next)) return res.redirect('/');", '  res.redirect(next);')).toEqual([
+      'VS-REDIRECT',
+    ]);
+    // 우회되는 모양 검사는 if 문에서도 검증이 아니다
+    expect(login("  if (!next.startsWith('/')) return res.redirect('/');", '  res.redirect(next);')).toEqual([
+      'VS-REDIRECT',
+    ]);
+  });
+
+  it('page 의 searchParams prop (await·props.searchParams·구조 분해)은 사용자 입력이다', () => {
+    const redirectPage = [
+      "import { redirect } from 'next/navigation';",
+      'export default async function Page({ searchParams }: { searchParams: Promise<{ next?: string }> }) {',
+      '  const { next } = await searchParams;',
+      "  redirect(next ?? '/');",
+      '}',
+    ];
+    expect(rules('app/go/page.tsx', ...redirectPage)).toEqual(['VS-REDIRECT']);
+    expect(rules('components/Go.tsx', ...redirectPage)).toEqual([]);
+    const props = [
+      'export default async function Page(props) {',
+      '  const sp = await props.searchParams;',
+      '  return fetch(sp.url);',
+      '}',
+    ];
+    expect(rules('src/app/preview/page.tsx', ...props)).toEqual(['VS-SSRF']);
+    const file = [
+      "import fs from 'fs';",
+      'export default function Page({ searchParams }) {',
+      "  return fs.readFileSync('/d/' + searchParams.f);",
+      '}',
+    ];
+    expect(rules('app/files/page.tsx', ...file)).toEqual(['VS-PATH']);
+    const metadata = [
+      'export async function generateMetadata({ searchParams }) {',
+      '  return fetch((await searchParams).src);',
+      '}',
+    ];
+    expect(rules('app/x/page.tsx', ...metadata)).toEqual(['VS-SSRF']);
+    // searchParams 가 아닌 prop 은 사용자 입력이 아니다
+    expect(
+      rules('app/x/page.tsx', 'export default async function Page({ title }) {', '  return fetch(title);', '}'),
+    ).toEqual([]);
+  });
+
+  it("서버 액션('use server')의 인자는 FormData 든 다른 값이든 사용자 입력이다", () => {
+    const fileAction = (...body: string[]) => rules('app/actions.ts', "'use server';", ...body);
+    expect(
+      fileAction(
+        'export async function create(formData: FormData) {',
+        "  await fetch(String(formData.get('url')));",
+        '}',
+      ),
+    ).toEqual(['VS-SSRF']);
+    expect(
+      fileAction(
+        'export async function remove(id: string) {',
+        "  await db.query('DELETE FROM t WHERE id = ' + id);",
+        '}',
+      ),
+    ).toEqual(['VS-SQLI']);
+    expect(
+      fileAction(
+        "import { redirect } from 'next/navigation';",
+        'export const login = async (formData: FormData) => {',
+        "  redirect(String(formData.get('next')));",
+        '};',
+      ),
+    ).toEqual(['VS-REDIRECT']);
+    // export 하지 않은 도우미 함수는 액션이 아니다
+    expect(fileAction('async function notify(url: string) {', '  await fetch(url);', '}')).toEqual([]);
+    const inline = [
+      'export default function Page() {',
+      '  async function save(formData: FormData) {',
+      "    'use server';",
+      "    await fetch(String(formData.get('hook')));",
+      '  }',
+      '  return <form action={save} />;',
+      '}',
+    ];
+    expect(rules('app/settings/page.tsx', ...inline)).toEqual(['VS-SSRF']);
+  });
+
+  it('검사한 뒤 같은 변수·멤버 식(또는 상위 객체)에 다시 대입하면 검증이 아니다', () => {
+    const files = (...body: string[]) =>
+      rules(
+        'routes/f.js',
+        "const FILES = ['a.pdf'];",
+        "app.get('/f', (req, res) => {",
+        ...body,
+        "  res.send(fs.readFileSync('/d/' + req.query.file));",
+        '});',
+      );
+    const check = '  if (!FILES.includes(req.query.file)) return res.sendStatus(404);';
+    expect(files(check)).toEqual([]);
+    expect(files(check, '  req.query.file = req.query.fallback;')).toEqual(['VS-PATH']);
+    expect(files(check, '  req.query = req.body;')).toEqual(['VS-PATH']);
+    expect(files('  req.query.file = String(req.query.file).trim();', check)).toEqual([]);
+    const redirect = login(
+      "  if (!ALLOWED.includes(req.query.next)) return res.redirect('/');",
+      '  req.query.next = req.query.back;',
+      '  res.redirect(req.query.next);',
+    );
+    expect(redirect).toEqual(['VS-REDIRECT']);
   });
 });
 

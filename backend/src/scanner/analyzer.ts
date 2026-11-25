@@ -22,6 +22,7 @@ import {
   type ConditionalGuard,
   dynamicPaths,
   FIXED_ORIGIN,
+  type FrameworkSources,
   flip,
   isGuardedConditional,
   isNumericSafe,
@@ -556,13 +557,16 @@ function pathGuardPolarity(
   names: Set<string>,
   scope: AnyPath['scope'],
   isTrustedList: (n: t.Node) => boolean,
+  isStable: (n: t.Node, key: string) => boolean,
 ): Polarity | null {
   if (node.type === 'UnaryExpression' && node.operator === '!')
-    return flip(pathGuardPolarity(node.argument, names, scope, isTrustedList));
+    return flip(pathGuardPolarity(node.argument, names, scope, isTrustedList, isStable));
   if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return null;
-  // file 또는 req.query.file 처럼 경로 식이 쓰는 것과 같은 변수·멤버 식을 검사하는지
-  const isSubject = (n: t.Node | null | undefined) =>
-    n?.type === 'Identifier' ? names.has(n.name) : names.has(memberChain(n)?.join('.') ?? '');
+  // file 또는 req.query.file 처럼 경로 식이 쓰는 것과 같은 변수·멤버 식을 검사하고, 그 뒤에 다시 대입하지 않았는지
+  const isSubject = (n: t.Node | null | undefined) => {
+    const key = n?.type === 'Identifier' ? n.name : (memberChain(n)?.join('.') ?? '');
+    return !!n && names.has(key) && isStable(n, key);
+  };
   const args = node.arguments as t.Node[];
   const callee = node.callee;
   if (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') {
@@ -587,7 +591,37 @@ function pathGuardPolarity(
 /** 파일 경로 사용 지점이 if 문의 경로 검증으로 보호되는지 */
 function isPathGuarded(sink: AnyPath, target: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
   const names = referencedKeys(target);
-  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope, isTrustedList));
+  const isStable = (n: t.Node, key: string) => !reassignedBetween(sink, key, n.end ?? 0);
+  return isGuarded(sink, (n) => pathGuardPolarity(n, names, sink.scope, isTrustedList, isStable));
+}
+
+/** 함수(또는 파일)마다 모은 대입: 대입한 변수·멤버 식 이름과 위치 */
+const ASSIGNMENTS = new WeakMap<t.Node, Array<{ target: string; start: number }>>();
+
+/**
+ * 검사 조건(from) 뒤, 사용 지점(sink) 전에 같은 변수·멤버 식이나 그 상위 객체에 다시 대입했는지.
+ * if (!FILES.includes(req.query.file)) return; req.query.file = other; 처럼 검사한 값을 바꾸면 검증이 아니다.
+ */
+function reassignedBetween(sink: AnyPath, key: string, from: number): boolean {
+  const scope = (sink.getFunctionParent() ?? sink.findParent((p: AnyPath) => p.isProgram())) as AnyPath | null;
+  if (!scope) return false;
+  let assignments = ASSIGNMENTS.get(scope.node);
+  if (!assignments) {
+    const found: Array<{ target: string; start: number }> = [];
+    scope.traverse({
+      AssignmentExpression(inner: AnyPath) {
+        const left = (inner.node as t.AssignmentExpression).left;
+        const target = left.type === 'Identifier' ? left.name : memberChain(left)?.join('.');
+        if (target) found.push({ target, start: inner.node.start ?? 0 });
+      },
+    });
+    assignments = found;
+    ASSIGNMENTS.set(scope.node, found);
+  }
+  const to = (sink.node as t.Node).start ?? 0;
+  return assignments.some(
+    ({ target, start }) => start > from && start < to && (key === target || key.startsWith(`${target}.`)),
+  );
 }
 
 /** typeof x === 'string' 처럼 값이 원시 타입임을 확인하는 조건의 방향 (NoSQL 연산자 객체 차단) */
@@ -659,11 +693,18 @@ function targetUrlKeys(url: AnyPath): Set<string> {
  * 검증으로 보지 않는 것: u.includes('slack.com') 같은 부분 문자열 검사, isString·isValidUrl 처럼 형식만 보는 함수,
  * body.allowlist.includes(u) 처럼 목록이 사용자 입력이거나 이 함수 안에서 바뀌는 경우 (isTrustedList 가 판단).
  */
-function urlGuardPolarity(node: t.Node, keys: Set<string>, isTrustedList: (n: t.Node) => boolean): Polarity | null {
+function urlGuardPolarity(
+  node: t.Node,
+  keys: Set<string>,
+  isTrustedList: (n: t.Node) => boolean,
+  isStable: (n: t.Node, key: string) => boolean,
+  trustsNamedCheck?: (callee: t.Node) => boolean,
+): Polarity | null {
   if (node.type === 'UnaryExpression' && node.operator === '!') {
-    return flip(urlGuardPolarity(node.argument, keys, isTrustedList));
+    return flip(urlGuardPolarity(node.argument, keys, isTrustedList, isStable, trustsNamedCheck));
   }
-  const isSubject = (n: t.Node | null | undefined) => urlKeys(n).some((key) => keys.has(key));
+  const isSubject = (n: t.Node | null | undefined) =>
+    !!n && urlKeys(n).some((key) => keys.has(key) && isStable(n, key));
   if (node.type === 'BinaryExpression' && ['===', '==', '!==', '!='].includes(node.operator)) {
     const sides = [node.left, node.right];
     if (!sides.some((n) => !!literalValue(n)) || !sides.some(isSubject)) return null;
@@ -675,13 +716,31 @@ function urlGuardPolarity(node: t.Node, keys: Set<string>, isTrustedList: (n: t.
   const member = callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee : null;
   const fixedOrigin = FIXED_ORIGIN.test(literalValue(args[0]) ?? '');
   if (propertyName(callee) === 'startsWith' && member && isSubject(member.object) && fixedOrigin) return 'safe-if-true';
-  return allowlistCallPolarity(node, { isSubject, isTrustedList });
+  return allowlistCallPolarity(node, { isSubject, isTrustedList, trustsNamedCheck });
 }
 
 /** 서버 요청 지점이 같은 URL 에 대한 if 문 검증(허용 목록 등)으로 보호되는지 */
-function isUrlGuarded(sink: AnyPath, url: AnyPath, isTrustedList: (n: t.Node) => boolean): boolean {
+function isUrlGuarded(
+  sink: AnyPath,
+  url: AnyPath,
+  isTrustedList: (n: t.Node) => boolean,
+  trustsNamedCheck?: (callee: t.Node) => boolean,
+): boolean {
   const keys = targetUrlKeys(url);
-  return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys, isTrustedList));
+  const isStable = (n: t.Node, key: string) => !reassignedBetween(sink, key, n.end ?? 0);
+  return keys.size > 0 && isGuarded(sink, (n) => urlGuardPolarity(n, keys, isTrustedList, isStable, trustsNamedCheck));
+}
+
+/**
+ * 같은 파일에 정의한 함수인지 (function isAllowed() {}·const isAllowed = () => …).
+ * 다른 모듈에서 가져온 검사 함수(security.isRedirectAllowed)는 구현을 볼 수 없어 이름만으로 믿지 않는다.
+ */
+function isLocalFunction(at: AnyPath, callee: t.Node): boolean {
+  if (callee.type !== 'Identifier') return false;
+  const binding = at.scope.getBinding(callee.name);
+  if (binding?.kind === 'hoisted') return true;
+  const init = binding?.kind === 'const' && binding.path.isVariableDeclarator() ? binding.path.node.init : null;
+  return init?.type === 'ArrowFunctionExpression' || init?.type === 'FunctionExpression';
 }
 
 // ── 고정 목록 판단 (경로·URL·리다이렉트 검증 공통) ──────────────
@@ -778,7 +837,7 @@ function isGuarded(sink: AnyPath, polarity: (n: t.Node) => Polarity | null): boo
 
 class FileAnalyzer {
   readonly findings: Finding[] = [];
-  private readonly tracker = new TaintTracker();
+  private readonly tracker: TaintTracker;
   private readonly secretLines: Set<number>;
 
   constructor(
@@ -788,8 +847,11 @@ class FileAnalyzer {
     private readonly namedSecrets: boolean,
     /** API 라우트·서버 폴더처럼 브라우저 번들에 들어가지 않는 파일 */
     private readonly serverOnly = false,
+    /** Next.js page 의 searchParams·서버 액션 인자처럼 파일마다 정해지는 입력 출처 */
+    sources?: FrameworkSources,
   ) {
     this.secretLines = secretLines;
+    this.tracker = new TaintTracker(sources);
   }
 
   // VS-CLIENT-SECRET: process.env.NEXT_PUBLIC_…·import.meta.env.VITE_… 로 서버 전용 키를 읽는다.
@@ -1261,7 +1323,11 @@ class FileAnalyzer {
   };
 
   /** 리다이렉트 목적지 검증: x.startsWith('/') 같은 모양 검사는 /\evil.com 으로 우회되어 고정 출처 접두어만 인정 */
-  private readonly redirectGuards: ConditionalGuard = { ...this.guards, shapeChecks: 'fixed-origin' };
+  private readonly redirectGuards: ConditionalGuard = {
+    ...this.guards,
+    shapeChecks: 'fixed-origin',
+    trustsNamedCheck: isLocalFunction,
+  };
 
   private hasFixedOrigin(path: AnyPath): boolean {
     const segments = stringSegments(path);
@@ -1567,6 +1633,16 @@ class FileAnalyzer {
     const relative = sameOriginUrlInput(path);
     if (relative) return this.isSafeRelativePath(relative);
     if (isGuardedConditional(path, this.redirectGuards)) return true;
+    // if (!ALLOWED.includes(next)) return res.redirect('/'); 처럼 같은 값을 if 문으로 검증 (SSRF 와 같은 기준)
+    if (
+      isUrlGuarded(
+        path,
+        path,
+        (n) => this.isTrustedList(path, n),
+        (callee) => isLocalFunction(path, callee),
+      )
+    )
+      return true;
     const segments = stringSegments(path);
     if (!segments) return false;
     const prefix = leadingStatic(segments);
@@ -1891,8 +1967,79 @@ export function analyzeSource(
   }
 
   const options = parserOptions(path, language, true);
-  const result = analyzeScript(content, options, secretLines, namedSecrets, SERVER_PATH.test(path));
+  const result = analyzeScript(
+    content,
+    options,
+    secretLines,
+    namedSecrets,
+    SERVER_PATH.test(path),
+    NEXT_PAGE.test(path),
+  );
   return { findings: dedupe([...secretFindings, ...result.findings]), parseError: result.parseError };
+}
+
+/** Next.js App Router 의 page 파일 (app/…/page.tsx): 기본 export 함수가 searchParams prop 을 받는다 */
+const NEXT_PAGE = /(^|[\\/])app[\\/](.+[\\/])?page\.[cm]?[jt]sx?$/;
+
+const hasUseServer = (directives: t.Directive[]) => directives.some((d) => d.value.value === 'use server');
+
+/** 패턴 안의 모든 식별자: { a, b: { c } }, [d], e = 1, ...f */
+function patternIdentifiers(node: t.Node | null | undefined, out: Set<t.Node>): void {
+  if (!node) return;
+  if (node.type === 'Identifier') out.add(node);
+  else if (node.type === 'AssignmentPattern') patternIdentifiers(node.left, out);
+  else if (node.type === 'RestElement') patternIdentifiers(node.argument, out);
+  else if (node.type === 'ArrayPattern') for (const element of node.elements) patternIdentifiers(element, out);
+  else if (node.type === 'ObjectPattern') {
+    for (const prop of node.properties) patternIdentifiers(prop.type === 'RestElement' ? prop : prop.value, out);
+  }
+}
+
+/**
+ * Next.js 입력 출처를 찾는다.
+ * - page 파일의 기본 export 함수·generateMetadata: searchParams prop (Promise 를 await 한 값 포함, 구조 분해·props.searchParams)
+ * - 서버 액션: 'use server' 파일에서 export 한 함수, 본문에 'use server' 가 있는 함수.
+ *   브라우저가 인자를 정해 직접 호출하므로 FormData 뿐 아니라 모든 인자가 사용자 입력이다.
+ */
+function nextjsSources(ast: t.File, code: string, isPage: boolean): FrameworkSources {
+  const sources: FrameworkSources = { params: new Set(), pageProps: new Set() };
+  if (!isPage && !code.includes('use server')) return sources;
+  const serverFile = hasUseServer(ast.program.directives);
+  const pageFunctions = new Set<t.Node>();
+  traverse(ast, {
+    ExportDefaultDeclaration(path) {
+      const decl = path.node.declaration;
+      if (decl.type !== 'Identifier') return void pageFunctions.add(decl);
+      // export default Page
+      const binding = path.scope.getBinding(decl.name)?.path;
+      if (binding?.isFunctionDeclaration()) pageFunctions.add(binding.node);
+      else if (binding?.isVariableDeclarator() && binding.node.init) pageFunctions.add(binding.node.init);
+    },
+  });
+  traverse(ast, {
+    Function(path) {
+      const fn = path.node;
+      const exported =
+        path.parentPath?.isExportNamedDeclaration() ||
+        path.parentPath?.isExportDefaultDeclaration() ||
+        (path.parentPath?.isVariableDeclarator() &&
+          !!path.parentPath.parentPath?.parentPath?.isExportNamedDeclaration());
+      const inlineAction = fn.body.type === 'BlockStatement' && hasUseServer(fn.body.directives);
+      if (inlineAction || (serverFile && exported))
+        for (const param of fn.params) patternIdentifiers(param, sources.params);
+      const metadata = fn.type === 'FunctionDeclaration' && fn.id?.name === 'generateMetadata' && exported;
+      if (!isPage || (!pageFunctions.has(fn) && !metadata)) return;
+      const first = fn.params[0]?.type === 'AssignmentPattern' ? fn.params[0].left : fn.params[0];
+      if (first?.type === 'Identifier') sources.pageProps.add(first);
+      if (first?.type !== 'ObjectPattern') return;
+      for (const prop of first.properties) {
+        const key =
+          prop.type === 'ObjectProperty' && !prop.computed && prop.key.type === 'Identifier' ? prop.key.name : '';
+        if (key === 'searchParams') patternIdentifiers((prop as t.ObjectProperty).value, sources.params);
+      }
+    },
+  });
+  return sources;
 }
 
 /** JS 코드 한 덩어리를 AST 로 분석한다 (실패하면 사유만 돌려줌). */
@@ -1902,6 +2049,7 @@ function analyzeScript(
   secretLines: Set<number>,
   namedSecrets: boolean,
   serverOnly = false,
+  nextPage = false,
 ): AnalysisResult {
   let ast: t.File;
   try {
@@ -1910,7 +2058,8 @@ function analyzeScript(
     return { findings: [], parseError: `구문 분석 실패: ${(error as Error).message}` };
   }
   try {
-    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets, serverOnly);
+    const sources = nextjsSources(ast, code, nextPage);
+    const analyzer = new FileAnalyzer(collectImports(ast), secretLines, namedSecrets, serverOnly, sources);
     traverse(ast, {
       MemberExpression: (p) => analyzer.memberExpression(p as AnyPath),
       OptionalMemberExpression: (p) => analyzer.memberExpression(p as AnyPath),

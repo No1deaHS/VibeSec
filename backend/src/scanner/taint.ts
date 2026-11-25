@@ -350,8 +350,26 @@ function unwrap(path: AnyPath): AnyPath {
   return current;
 }
 
+/** 파일마다 찾은 프레임워크 입력 출처 (analyzer 가 파일 경로·'use server' 지시문으로 판단해 넘긴다) */
+export interface FrameworkSources {
+  /** 값 전체가 사용자 입력인 매개변수: 서버 액션의 인자, page 의 ({ searchParams }) */
+  params: Set<t.Node>;
+  /** .searchParams 가 사용자 입력인 page props 매개변수: (props) => props.searchParams */
+  pageProps: Set<t.Node>;
+}
+
 export class TaintTracker {
   private readonly cache = new WeakMap<t.Node, boolean>();
+
+  constructor(private readonly sources: FrameworkSources = { params: new Set(), pageProps: new Set() }) {}
+
+  /** req.query.x 같은 요청 출처이거나, page props 의 searchParams (props.searchParams.q) */
+  private isSource(path: AnyPath, chain: string[]): boolean {
+    if (isSourceChain(chain)) return true;
+    const [root, second] = chain;
+    const binding = root && second === 'searchParams' ? path.scope.getBinding(root) : undefined;
+    return !!binding && this.sources.pageProps.has(binding.identifier);
+  }
 
   isTainted(path: AnyPath | null | undefined): boolean {
     if (!path?.node) return false;
@@ -380,7 +398,7 @@ export class TaintTracker {
       case 'MemberExpression':
       case 'OptionalMemberExpression': {
         const chain = memberChain(node);
-        if (chain && isSourceChain(chain)) return true;
+        if (chain && this.isSource(path, chain)) return true;
         return this.check(path.get('object') as AnyPath, depth + 1, seen);
       }
       case 'TemplateLiteral':
@@ -447,13 +465,15 @@ export class TaintTracker {
     const decl = binding.path as AnyPath;
     // ({ query }: Request, res) => … 처럼 요청 객체를 매개변수에서 바로 구조 분해
     if (binding.kind === 'param' && isDestructuredRequestParam(decl, binding.identifier)) return true;
+    // 서버 액션의 인자, page 의 ({ searchParams })
+    if (binding.kind === 'param' && this.sources.params.has(binding.identifier)) return true;
     if (decl.isVariableDeclarator()) {
       const init = decl.get('init') as AnyPath;
       if (init.node && this.check(init, depth + 1, seen)) return true;
-      // const { query } = req → req.query
+      // const { query } = req → req.query, const { searchParams } = props
       const keys = patternKeys((decl.node as t.VariableDeclarator).id, binding.identifier);
       const base = init.node ? memberChain(init.node) : null;
-      if (keys?.length && base && isSourceChain([...base, ...keys])) return true;
+      if (keys?.length && base && this.isSource(init, [...base, ...keys])) return true;
       // for (const item of req.body.items)
       const loop = decl.parentPath?.parentPath as AnyPath | null;
       if (!init.node && loop && (loop.isForOfStatement() || loop.isForInStatement())) {
@@ -649,6 +669,12 @@ export interface GuardContext {
   isSubject: (node: t.Node) => boolean;
   /** 사용자 입력이 섞이지 않고 같은 함수 안에서 바뀌지 않는 고정 목록인지 */
   isTrustedList: (node: t.Node) => boolean;
+  /**
+   * 이름으로 판단하는 검사 함수(isAllowedHost)를 믿을지. 없으면 이름만으로 믿는다.
+   * 리다이렉트는 같은 파일에 정의한 함수만 믿는다: 가져온 함수(security.isRedirectAllowed)는 구현을 볼 수 없고,
+   * 허용 목록이라면서 부분 문자열만 보는 구현이 흔하다 (Juice Shop 리다이렉트 챌린지).
+   */
+  trustsNamedCheck?: (callee: t.Node) => boolean;
 }
 
 /**
@@ -668,6 +694,7 @@ export function allowlistCallPolarity(node: t.Node, ctx: GuardContext): Polarity
       callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression' ? callee.object : null;
     return list && ctx.isTrustedList(list) ? 'safe-if-true' : null;
   }
+  if (ctx.trustsNamedCheck && !ctx.trustsNamedCheck(callee)) return null;
   if (DENYLIST_NAME.test(name)) return 'safe-if-false';
   return ALLOWLIST_NAME.test(name) ? 'safe-if-true' : null;
 }
@@ -745,6 +772,8 @@ export interface ConditionalGuard {
    * 우회되는 곳. startsWith('https://고정 출처/') 만 인정한다.
    */
   shapeChecks: 'any' | 'fixed-origin';
+  /** at 위치에서 본 이름 기반 검사 함수를 믿을지 (GuardContext.trustsNamedCheck 와 같음, 없으면 믿는다) */
+  trustsNamedCheck?: (at: AnyPath, callee: t.Node) => boolean;
 }
 
 /**
@@ -765,7 +794,12 @@ export function isGuardedConditional(rawPath: AnyPath | null | undefined, guard:
   }
   if (node.type !== 'ConditionalExpression') return false;
   // 삼항식은 어느 값을 검사했는지 따지지 않고, 검사 호출과 갈래의 방향만 본다
-  const ctx: GuardContext = { isSubject: () => true, isTrustedList: (list) => guard.isTrustedList(path, list) };
+  const trusts = guard.trustsNamedCheck;
+  const ctx: GuardContext = {
+    isSubject: () => true,
+    isTrustedList: (list) => guard.isTrustedList(path, list),
+    trustsNamedCheck: trusts && ((callee) => trusts(path, callee)),
+  };
   const leaf = (p: AnyPath): Polarity | null => {
     const n = p.node as t.Node;
     if (n.type === 'BinaryExpression') return originComparison(p);

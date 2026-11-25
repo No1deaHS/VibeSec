@@ -41,11 +41,11 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
 
 | 폴더 | 내용 |
 |---|---|
-| `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts` — Express `req.*`, Fetch API 요청 본문 `await req.json()`·`formData()`·`text()`, `location` 등), 시크릿 패턴(`secrets.ts`), Supabase·Firebase·공개 환경 변수(`baas.ts`), 규칙 카탈로그(`rules.ts`) |
+| `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts` — Express `req.*`, Fetch API 요청 본문 `await req.json()`·`formData()`·`text()`, Next.js page 의 `searchParams`·서버 액션(`'use server'`) 인자, `location` 등), 시크릿 패턴(`secrets.ts`), Supabase·Firebase·공개 환경 변수(`baas.ts`), 규칙 카탈로그(`rules.ts`) |
 | `backend/src/pipeline` | 큐(BullMQ), 워커 처리(`process-scan.ts`), AI 검증·응답 파싱(`ai-verifier.ts`), 추천 코드 재검사(`suggestion-check.ts`), 의존성 점검(`dependencies.ts`), 점수 |
 | `backend/src/routes` | REST API: MVP 15개 + 2차 범위 8개 (+ `/health`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
-| `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 256건) |
+| `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 268건) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -196,7 +196,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
 
-현재 벤치마크 결과: 코드 규칙 16종 · 256건 · Precision 100% · Recall 100% (의존성 규칙 2종은 외부 데이터라 제외, 가짜 OSV·npm 응답으로 단위·통합 테스트).
+현재 벤치마크 결과: 코드 규칙 16종 · 268건 · Precision 100% · Recall 100% (의존성 규칙 2종은 외부 데이터라 제외, 가짜 OSV·npm 응답으로 단위·통합 테스트).
 > ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 그래서 아래 외부 검증을 함께 봅니다.
 
 ### 외부 검증 (공개 취약 프로젝트)
@@ -233,7 +233,7 @@ npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처�
 npm run lint && npm run typecheck
 ```
 
-- `test/scanner.test.ts`: 벤치마크 256건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, Supabase·Firebase·공개 환경 변수, Fetch API 요청 본문 출처(Next.js Route Handler·SvelteKit·Hono), 경로·리다이렉트·URL 허용 목록 검증 공통 기준(고정 목록·허용 목록 이름·반대 뜻 이름·URL 출처 비교), 규칙 가이드의 안전한 코드가 탐지되지 않는지, 점수
+- `test/scanner.test.ts`: 벤치마크 268건, 위치 계산(HTML 속성·템플릿 포함), 시크릿 마스킹·테스트/번역 파일 처리, Supabase·Firebase·공개 환경 변수, Fetch API 요청 본문 출처(Next.js Route Handler·SvelteKit·Hono), Next.js page searchParams·서버 액션 인자, 경로·리다이렉트·URL 허용 목록 검증 공통 기준(고정 목록·허용 목록 이름·반대 뜻 이름·URL 출처 비교), 규칙 가이드의 안전한 코드가 탐지되지 않는지, 점수
 - `test/ai-verifier.test.ts`: AI 응답 스키마 검증·재요청·구문 검증·추천 코드 재검사·UNVERIFIED 폴백
 - `test/dependencies.test.ts`: package.json·lock 해석, OSV·npm 응답 판정(가짜 fetch), 조회 실패 시 건너뛰기
 - `test/api.e2e.test.ts`: 업로드 → 워커 → 결과 조회 → 피드백 → 지표·보고서, AI 검증·의존성 점검 선택, 권한(404)·검증·413·429
