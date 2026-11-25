@@ -42,7 +42,9 @@ export async function createTestDb(config: Config): Promise<Db> {
 
 export async function resetDb(db: Db): Promise<void> {
   await db.query(
-    'TRUNCATE users, projects, scans, scan_files, vulnerabilities, suggestions, refresh_tokens RESTART IDENTITY CASCADE',
+    `TRUNCATE users, projects, scans, scan_files, vulnerabilities, suggestions, refresh_tokens,
+              webhook_events, github_installations, github_link_states, github_pull_requests, github_pull_scans
+     RESTART IDENTITY CASCADE`,
   );
 }
 

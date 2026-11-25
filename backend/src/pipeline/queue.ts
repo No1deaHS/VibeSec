@@ -17,11 +17,28 @@ export interface SuggestionJobData {
   suggestionId: number;
 }
 
-export type JobData = ScanJobData | SuggestionJobData;
+/** GitHub Webhook 처리 (PR 파일 내려받기 → 스캔 생성, 설치 정리) */
+export const GITHUB_EVENT_JOB_NAME = 'github-event';
+/** 끝난 PR 스캔의 결과를 PR 코멘트로 작성·갱신 */
+export const GITHUB_COMMENT_JOB_NAME = 'github-comment';
+
+export interface GithubEventJobData {
+  deliveryId: string;
+}
+
+export interface GithubCommentJobData {
+  scanId: number;
+}
+
+export type JobData = ScanJobData | SuggestionJobData | GithubEventJobData | GithubCommentJobData;
 
 export interface ScanQueue {
   enqueue(scanId: number): Promise<void>;
   enqueueSuggestion(suggestionId: number): Promise<void>;
+  /** run: 같은 전달을 다시 처리할 때(실패 후 재전송) 작업 ID 를 새로 만들기 위한 회차 */
+  enqueueGithubEvent(deliveryId: string, run: number): Promise<void>;
+  /** key: 같은 스캔의 코멘트를 다른 계기로 다시 갱신할 때 작업 ID 를 구분 */
+  enqueueGithubComment(scanId: number, key?: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -58,6 +75,12 @@ export function createScanQueue(redisUrl: string, name: string, prefix?: string)
         { suggestionId },
         { jobId: `suggestion-${suggestionId}`, attempts: 2, backoff: { type: 'fixed', delay: 5_000 } },
       );
+    },
+    async enqueueGithubEvent(deliveryId, run) {
+      await queue.add(GITHUB_EVENT_JOB_NAME, { deliveryId }, { jobId: `github-event-${deliveryId}-${run}` });
+    },
+    async enqueueGithubComment(scanId, key = 'done') {
+      await queue.add(GITHUB_COMMENT_JOB_NAME, { scanId }, { jobId: `github-comment-${scanId}-${key}` });
     },
     async close() {
       await queue.close();

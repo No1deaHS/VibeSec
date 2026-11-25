@@ -317,6 +317,7 @@ dc ps
 docker image prune -f        # 이전 이미지 정리 (디스크 확보)
 ```
 - 새 마이그레이션은 api 가 시작할 때 자동으로 적용됩니다.
+- GitHub App 연동(PR 스캔·코멘트)을 켜려면 업데이트 전에 [GITHUB_APP.md](GITHUB_APP.md) 2~4장대로 `.env.production` 에 GitHub App 값 네 개를 채웁니다. 네 값을 모두 비워 두면 연동만 꺼진 채로 동작합니다 (일부만 채우면 api·worker 가 시작하지 않음).
 - `.env.production` 의 `DOMAIN` 을 바꾸면 web 이미지에 주소가 빌드 때 들어가므로 `dc up -d --build` 로 다시 빌드해야 합니다. 다른 값만 바꿨다면 `dc up -d` 로 충분합니다 (바뀐 서비스만 다시 시작).
 
 ## 7. 로그 보기

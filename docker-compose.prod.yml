@@ -34,6 +34,15 @@ x-backend-env: &backend-env
   AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-10}
   SCAN_RATE_LIMIT_MAX: ${SCAN_RATE_LIMIT_MAX:-20}
   MAX_ACTIVE_SCANS: ${MAX_ACTIVE_SCANS:-5}
+  # 사용자가 보는 주소 (PR 코멘트의 결과 화면 링크)
+  PUBLIC_URL: "https://${DOMAIN:?DOMAIN 을 .env.production 에 설정하세요}"
+  # GitHub App (넷 다 비우면 GitHub 연동을 끈다. 만드는 순서는 docs/GITHUB_APP.md)
+  # api 는 설치 확인·저장소 목록, worker 는 PR 파일 내려받기·코멘트에 api.github.com 을 부른다.
+  GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+  GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+  GITHUB_APP_PRIVATE_KEY_BASE64: ${GITHUB_APP_PRIVATE_KEY_BASE64:-}
+  GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+  GITHUB_SCANS_PER_HOUR: ${GITHUB_SCANS_PER_HOUR:-30}
   # 요청은 caddy 를 거쳐 들어온다. caddy 가 있는 public 네트워크 대역을 신뢰해야 X-Forwarded-For 의
   # 실제 클라이언트 IP 로 요청 제한(IP 당)을 건다. 기본값 loopback 이면 모든 사용자가 caddy IP 하나로 보인다.
   # caddy 는 클라이언트가 보낸 X-Forwarded-For 를 버리고 실제 접속 IP 로 바꿔 넘기므로 위조할 수 없다.
