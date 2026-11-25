@@ -1,0 +1,184 @@
+# VibeSec 운영 배포 (가상 서버 한 대). 실행 순서는 docs/DEPLOY.md
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+#
+# 요청 흐름: 브라우저 ─443─▶ caddy ─┬─ /api/*·/docs ─▶ api ─▶ postgres·redis ◀─ worker
+#                                   └─ 그 밖의 페이지 ─▶ web (Next.js)
+# 호스트에 포트를 여는 서비스는 caddy(80·443) 하나뿐이다. web·api·worker·postgres·redis 는 docker 내부 네트워크에만 있다.
+# 모든 서비스는 restart: unless-stopped 라 서버를 재부팅하면 docker 서비스와 함께 다시 뜬다.
+name: vibesec-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# API·워커 공통 환경 변수 (값은 .env.production, 키 설명은 .env.production.example)
+x-backend-env: &backend-env
+  NODE_ENV: production
+  DATABASE_URL: postgres://${POSTGRES_USER:-vibesec}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 를 .env.production 에 설정하세요}@postgres:5432/${POSTGRES_DB:-vibesec}
+  REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 를 .env.production 에 설정하세요}@redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 을 .env.production 에 설정하세요}
+  JWT_TTL: ${JWT_TTL:-15m}
+  REFRESH_TTL_DAYS: ${REFRESH_TTL_DAYS:-14}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  AI_MODEL: ${AI_MODEL:-claude-opus-5-5}
+  AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-30000}
+  AI_MAX_CALLS_PER_SCAN: ${AI_MAX_CALLS_PER_SCAN:-30}
+  DEPENDENCY_CHECK: ${DEPENDENCY_CHECK:-true}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+  UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-5242880}
+  UPLOAD_MAX_FILES: ${UPLOAD_MAX_FILES:-300}
+  SOURCE_RETENTION_DAYS: ${SOURCE_RETENTION_DAYS:-7}
+  RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-300}
+  AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-10}
+  SCAN_RATE_LIMIT_MAX: ${SCAN_RATE_LIMIT_MAX:-20}
+  MAX_ACTIVE_SCANS: ${MAX_ACTIVE_SCANS:-5}
+  # 요청은 caddy 를 거쳐 들어온다. caddy 가 있는 public 네트워크 대역을 신뢰해야 X-Forwarded-For 의
+  # 실제 클라이언트 IP 로 요청 제한(IP 당)을 건다. 기본값 loopback 이면 모든 사용자가 caddy IP 하나로 보인다.
+  # caddy 는 클라이언트가 보낸 X-Forwarded-For 를 버리고 실제 접속 IP 로 바꿔 넘기므로 위조할 수 없다.
+  TRUST_PROXY: 172.28.10.0/24
+
+x-node-healthcheck: &node-healthcheck
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      DOMAIN: "${DOMAIN:?DOMAIN 을 .env.production 에 설정하세요 (예 vibesec.example.com 또는 203.0.113.7.sslip.io)}"
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-31536000}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # 발급받은 인증서 (지우면 다시 발급받는다 — Let's Encrypt 발급 횟수 제한 주의)
+      - caddy_config:/config
+    networks:
+      - public
+    logging: *logging
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://api:4000
+        NEXT_PUBLIC_SITE_URL: https://${DOMAIN:?DOMAIN 을 .env.production 에 설정하세요}
+    image: vibesec-web:latest
+    restart: unless-stopped
+    healthcheck:
+      <<: *node-healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    networks:
+      - public
+    logging: *logging
+
+  api:
+    build: ./backend
+    image: vibesec-backend:latest
+    restart: unless-stopped
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *node-healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    networks:
+      - public
+      - private
+    logging: *logging
+
+  worker:
+    build: ./backend
+    image: vibesec-backend:latest
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 종료 신호를 받으면 처리 중인 스캔을 마무리하고 끝낸다
+    stop_grace_period: 60s
+    networks:
+      - private
+      - outbound # AI 검증(Anthropic)·의존성 점검(OSV.dev·npm) 외부 조회
+    logging: *logging
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vibesec}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 를 .env.production 에 설정하세요}
+      POSTGRES_DB: ${POSTGRES_DB:-vibesec}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - private
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    # BullMQ 큐: 메모리가 차도 작업을 지우지 않게 noeviction, 재시작해도 큐가 남도록 AOF 저장
+    command:
+      [
+        "redis-server",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD 를 .env.production 에 설정하세요}",
+        "--appendonly",
+        "yes",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - private
+    logging: *logging
+
+networks:
+  # caddy ↔ web·api. 이 대역을 api 의 TRUST_PROXY 로 신뢰한다 (위 x-backend-env).
+  public:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+  # api·worker ↔ postgres·redis. internal: 바깥 인터넷과 연결되지 않는 내부 전용 네트워크
+  private:
+    internal: true
+  # worker 의 외부 조회 전용
+  outbound: {}
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

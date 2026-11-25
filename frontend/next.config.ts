@@ -20,6 +20,9 @@ const contentSecurityPolicy = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // Docker 이미지(frontend/Dockerfile)를 만들 때만 standalone 출력(server.js + 필요한 node_modules)을 켠다.
+  // Windows 로컬 빌드에서는 standalone 이 심볼릭 링크를 만들다 실패할 수 있어 기본 출력을 그대로 둔다.
+  output: process.env.NEXT_OUTPUT_STANDALONE === "1" ? "standalone" : undefined,
   async rewrites() {
     return [
       { source: "/api/v1/:path*", destination: `${backendUrl}/api/v1/:path*` },
