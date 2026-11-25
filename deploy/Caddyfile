@@ -1,0 +1,31 @@
+# VibeSec 운영용 Caddy 설정 (docker-compose.prod.yml 이 /etc/caddy/Caddyfile 로 마운트한다)
+#
+# DOMAIN 에 실제 도메인을 넣으면 Let's Encrypt 인증서를 자동으로 받고 갱신한다 (80·443 이 열려 있어야 함).
+#   도메인이 없으면 "<서버 공인 IP>.sslip.io" (예: 203.0.113.7.sslip.io) 를 쓸 수 있다.
+#   DOMAIN=localhost 면 Caddy 내부 인증서로 HTTPS 를 연다 (로컬 확인용, 브라우저 경고는 정상).
+# HTTP(80) 요청은 HTTPS 로 자동 리다이렉트된다.
+
+{$DOMAIN} {
+	# HSTS: 페이지와 API 응답 모두 같은 값으로 맞춘다 (API 가 보낸 값도 덮어씀).
+	# 로컬 확인 때는 HSTS_MAX_AGE=0 으로 두어 브라우저가 localhost 를 HTTPS 로 고정하지 않게 한다.
+	header >Strict-Transport-Security "max-age={$HSTS_MAX_AGE:31536000}; includeSubDomains"
+	header -Server
+
+	# API·Swagger 는 Next.js 를 거치지 않고 API 로 바로 보낸다.
+	# Next.js rewrites 프록시는 30초가 지나면 요청을 끊어서, 스캔 진행 SSE(/scans/{id}/events)가 도중에 끊긴다.
+	# Caddy 는 클라이언트가 보낸 X-Forwarded-For 를 믿지 않고 실제 접속 IP 로 바꿔 넘긴다 (API 의 TRUST_PROXY 가 Caddy 를 신뢰).
+	@api path /api/* /docs /docs/*
+	handle @api {
+		reverse_proxy api:4000
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy web:3000
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

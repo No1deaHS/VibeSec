@@ -1,0 +1,11 @@
+# 빌드 컨텍스트에서 뺄 것: 설치·빌드 산출물, 시크릿, 테스트·도구 산출물
+node_modules
+dist
+coverage
+.cache
+.env
+.env.*
+*.log
+*.tsbuildinfo
+test
+scripts

@@ -39,6 +39,8 @@ AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을
                                                      AST 분석 → AI 검증 → 점수
 ```
 
+운영 배포에서는 Caddy 가 HTTPS 를 받아 `/api/*`·`/docs` 는 API 로, 나머지 페이지는 Next.js 로 보냅니다 ([docs/DEPLOY.md](docs/DEPLOY.md)).
+
 | 폴더 | 내용 |
 |---|---|
 | `backend/src/scanner` | 탐지 엔진: Babel AST + 함수 내부 오염 추적(`taint.ts` — Express `req.*`, Fetch API 요청 본문 `await req.json()`·`formData()`·`text()`, Next.js page·layout·route 의 동적 경로 `params`·page 의 `searchParams`·서버 액션(`'use server'`) 인자, `location` 등), 시크릿 패턴(`secrets.ts`), Supabase·Firebase·공개 환경 변수(`baas.ts`), 규칙 카탈로그(`rules.ts`) |
@@ -78,6 +80,8 @@ npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프�
 ```
 
 프로덕션: `npm run build` 후 `npm start` / `npm run start:worker`. 프런트엔드의 `/api/v1` 프록시 주소는 **빌드 시점**의 `BACKEND_URL` 로, canonical·`sitemap.xml`·`robots.txt` 에 쓰는 공개 주소는 **빌드 시점**의 `NEXT_PUBLIC_SITE_URL` 로 정해집니다.
+
+**운영 배포 (가상 서버 한 대)**: `docker-compose.prod.yml` 로 Caddy(HTTPS 자동 발급)·web·api·worker·PostgreSQL·Redis 를 함께 띄웁니다. 외부에는 Caddy 의 80·443 만 열립니다. 서버 준비부터 첫 배포·업데이트·롤백·백업 복구·점검 목록까지 [docs/DEPLOY.md](docs/DEPLOY.md) 의 명령을 순서대로 실행하면 됩니다 (PC 의 Docker Desktop 으로 `https://localhost` 에서 같은 구성을 미리 확인하는 방법 포함).
 
 보안 가이드(`/rules`)는 백엔드 규칙에서 생성한 `frontend/src/generated/rules.json` 으로 빌드 때 HTML 을 만듭니다. 규칙을 바꾸면 `cd backend && npm run export:rules` 로 다시 생성하세요 (최신이 아니면 백엔드 테스트가 실패합니다).
 
@@ -262,6 +266,11 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 - **Terraform·HCL 변수 참조를 시크릿으로 잡는 정적 오탐**: `private_key = var.tls_private_key` 처럼 값이 리터럴이 아닌 변수 참조(`var.`·`local.`·`module.` 등)도 VS-SECRET 으로 탐지합니다 (외부 검증 `iacLeakedKeyChallenge_1.tf:170`). 리터럴 값만 시크릿으로 보도록 고치고 벤치마크에 안전 사례를 추가할 예정입니다.
 - **AI 의 시크릿 판정을 보수적으로**: 외부 검증에서 데모·시드 자격 증명 13건이 "교육용 앱의 공개 데모 데이터"라는 이유로 REJECTED 되었습니다. 일반 서비스 코드에서도 같은 이유로 걸러질 수 있으므로, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)과 일반 서비스 코드의 하드코딩 비밀번호는 "데모·예시"라는 이유만으로 REJECTED 하지 못하게 할 예정입니다 (프롬프트 지침 또는 판정 후 규칙). 테스트 파일·명확한 플레이스홀더(`changeme`·`xxx` 등)는 지금처럼 거릅니다. 일반 서비스 코드처럼 보이는 seed 비밀번호 사례로 바꾸기 전후 판정을 비교합니다 (실제 API 호출 필요).
+- **배포 자동화(CI/CD)**: 지금은 서버에서 `git pull` → `docker compose up -d --build` 를 직접 실행합니다 ([docs/DEPLOY.md](docs/DEPLOY.md)). 다음 단계로 GitHub Actions 에서 이미지를 빌드해 레지스트리에 올리고 서버가 받아 교체하게 할 예정입니다. 그러면 서버에서 빌드하지 않아 메모리 부담도 없어집니다.
+- **GitHub 연동**: GitHub OAuth 로그인, Webhook·PR 스캔·코멘트 (공개 주소가 생겼으므로 이어서 진행).
+- **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
+- **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
+- **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
 
 ---
 
