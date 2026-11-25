@@ -1,4 +1,4 @@
-# VibeSec 인수인계 문서 (2026-11-25 기준)
+# VibeSec 인수인계 문서 (2026-11-26 기준)
 
 새 대화(Claude 또는 Claude Code)를 시작할 때 이 문서를 먼저 붙여 넣거나 읽게 한다.
 
@@ -28,22 +28,25 @@
 | 명령 별칭 | `dc` = `docker compose --env-file /opt/vibesec/.env.production -f /opt/vibesec/docker-compose.prod.yml` |
 | 백업 | 매일 03:30 cron, `/var/backups/vibesec`, 7일 보관 |
 | 런북 | `docs/DEPLOY.md` (배포·업데이트·롤백·복구), `docs/GITHUB_APP.md` (GitHub App) |
+| Anthropic API 키 | 서버 `.env.production` 에 `ANTHROPIC_API_KEY` 설정 완료 (2026-11-25) |
+| GitHub App | 실서버 점검(`docs/GITHUB_APP.md` 8장 ①~④) 통과 (2026-11-25) |
 
 업데이트 배포: `sudo bash deploy/backup.sh` → `git pull --ff-only` → `dc up -d --build` → `dc ps`
 
-아직 안 한 것: Anthropic API 키 넣기(넣을 때 Anthropic 콘솔에서 월 사용 한도 먼저 설정), AWS 루트 MFA(무료 플랜이라 메뉴를 못 찾음)
+아직 안 한 것: AWS 루트 MFA(무료 플랜이라 메뉴를 못 찾음). Anthropic 콘솔의 월 사용 한도가 설정돼 있는지 시연 전에 한 번 확인
 
 ## 4. 성과 지표 (공식 수치)
 | 지표 | 목표 | 현재 |
 |---|---|---|
-| REST API | 15개 이상 | **23개** (main) → PR #20 머지 시 **29개** |
+| REST API | 15개 이상 | **29개** (Swagger 에 29개 모두 한국어 summary·설명·태그) |
 | 탐지 취약점 | 10종 이상 | **18종** (코드 16 + 의존성 2, OWASP Top 10 2021) |
 | 탐지 정확도 | 80% 이상 | 외부 검증 Recall **32/32**, Precision 정적 **85.7%** → AI 판정 후 **100%** (Opus 5.5) |
-| 배포·문서 | 배포 URL, Swagger, README | ✅ 배포 URL, `/docs` Swagger, README·런북 |
+| 배포·문서 | 배포 URL, Swagger, README | ✅ 배포 URL, `/docs` Swagger, README·사용자 가이드(`docs/USER_GUIDE.md`)·런북 2개 |
+| 조회 API 응답 시간 | p95 500ms 이하 | p95 **15ms 이내** (스캔 200·취약점 2만 건, `npm run perf`) |
 
 - 내부 벤치마크 **276건** Precision·Recall 100% (CI 게이트: 10종 이상·80% 이상)
-- 테스트: main 기준 backend 436 + frontend 52 = **488개** / PR #20 기준 backend 464 + frontend 59 = **523개**
-- 테이블: main 7개 → PR #20 머지 시 12개
+- 테스트: backend 464 + frontend 59 = **523개**
+- 테이블: **12개**
 - ⚠ 예전 수치(외부 검증 Precision 92.0%, 테스트 403개, 벤치마크 217건)는 포트폴리오 PDF·중간보고서에 남아 있음. 92.0%는 정답 기록 오류 7건을 정정하기 전 값
 
 ## 5. 주차별 진행과 근거 PR
@@ -56,21 +59,21 @@
 | 8 | 백엔드 로직·DB 고도화 | AI 판정 재사용, 추천 재검사, 외부 전송 선택, HTML·SARIF 보고서 | PR #6 |
 | 9 | 추가 요구사항·신규 기능 | 바이브 코딩 스택 규칙, 의존성 점검(18종), 가이드 공개 페이지·SEO, 결함 2건 | PR #6~#8 |
 | 10 | 통합 테스트·보안 점검 | Route Handler 본문 추적(SSRF 미탐 수정), 검증 인식 강화(#9~#14), 자체 보안 점검·audit 0건·보안 헤더(#15), AI 포함 정확도 측정·비용 실측(#16·#17), 정답 기록 정정(#18) | PR #9~#18 |
-| 11 | 피드백 반영·서버 안정화 | docker compose 운영 배포 구성·런북(#19), **Lightsail 실배포**, GitHub App PR 스캔·코멘트(#20) | PR #19·#20 |
-| 12 | DB·성능 최적화 | **아직 안 함** | — |
-| 13 | 문서화 | 런북 2개 완료, 나머지 미정 | — |
+| 11 | 피드백 반영·서버 안정화 | docker compose 운영 배포 구성·런북(#19), **Lightsail 실배포**, GitHub App PR 스캔·코멘트(#20, 실서버 점검 ①~④ 통과 11/25) | PR #19·#20 |
+| 12 | DB·성능 최적화 | 성능 측정 스크립트(`npm run perf`), 조회 API p95 15ms 이내(기준 500ms)로 개선 불필요, 300개 파일 스캔 약 2.5초 | PR #21 |
+| 13 | 문서화 | README 맨 위 정리(소개·주소·핵심 기능·성과 지표·문서 목록), 사용자 가이드(`docs/USER_GUIDE.md`), Swagger 설명 빠진 14개 채움, 정확도·성능 기록을 `docs/ACCURACY.md`·`docs/PERFORMANCE.md` 로 분리, 문서 수치 확인 | `feature/docs-week13` PR |
 
 보고서: 3~9주차 보고서·세부사항 보고서, 중간보고서(11/02 제출) 완료. **10~13주차는 13주차 작업이 끝난 뒤 한 번에** 만든다. 형식은 세부사항 보고서 내용을 주차 보고서(양식3) 한 파일에 넣는 방식. 양식(.hwp/.hwpx)은 그때 다시 올려야 함.
 
 ## 6. 지금 진행 중
-PR #20 머지 완료(7a28701), 실제 GitHub·서버 점검은 사람이 진행 중
+PR #21 머지 완료(8710fe8). 13주차 문서화 PR(`feature/docs-week13`) 리뷰·머지 대기. GitHub App 실서버 점검은 통과(2026-11-25)
 
 ## 7. 남은 할 일 (우선순위)
-1. PR #20 실제 점검 → 머지 (시연 하이라이트: PR에 봇 코멘트)
-2. Anthropic API 키 + 월 사용 한도 (시연 전)
-3. 12주차: 성능 측정·개선 (조회 API p95, 스캔 처리 시간, 인덱스) — 범위 작게
-4. 13주차: 문서화 (README 정리, 사용자 가이드, Swagger 확인)
-5. 10~13주차 보고서, 포트폴리오 PDF 수치 갱신(85.7%/100%, 테스트 수, 배포 URL)
+1. ~~PR #20 실제 점검 → 머지~~ 완료 (점검 ①~④ 통과 2026-11-25, 시연 하이라이트: PR에 봇 코멘트)
+2. ~~Anthropic API 키~~ 서버 설정 완료 (2026-11-25). 월 사용 한도는 콘솔에서 확인
+3. ~~12주차: 성능 측정·개선~~ 완료 (PR #21, 개선 불필요)
+4. 13주차: 문서화 — `feature/docs-week13` PR 머지
+5. 10~13주차 보고서, 포트폴리오 PDF 수치 갱신(85.7%/100%, 테스트 523개, API 29개, 배포 URL)
 6. 선택: CI/CD 자동 배포, strix 보안 점검(본인 서버 주소에만), MFA
 
 ## 8. 알려진 한계 (README "향후 과제"에 있음)
@@ -83,3 +86,4 @@ PR #20 머지 완료(7a28701), 실제 GitHub·서버 점검은 사람이 진행 
 - 백업이 같은 서버에만 있음 (중요 시점에 PC로 내려받기)
 - 도메인에 AAAA(IPv6) 레코드 두지 않기 (IPv6 사용자가 같은 IP로 보여 요청 제한 공유)
 - Next.js 페이지 CSP에 `unsafe-inline` 남음 (nonce 방식 필요)
+- `/metrics`는 요청마다 전체 집계, 스캔 저장은 행 단위 쿼리 (데이터가 늘면 다시 측정)
