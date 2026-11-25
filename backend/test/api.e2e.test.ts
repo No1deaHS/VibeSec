@@ -1060,3 +1060,49 @@ describe('공통 규격', () => {
     expect(operations).toHaveLength(15 + secondPhase.length);
   });
 });
+
+describe('보안 헤더', () => {
+  const COMMON = {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'cross-origin-resource-policy': 'same-origin',
+  };
+  const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+
+  it('정상·인증 실패·없는 경로 응답 모두에 붙고, API 응답은 캐시하지 않는다', async () => {
+    const responses = await Promise.all([
+      app.inject({ method: 'GET', url: '/health' }),
+      app.inject({ method: 'GET', url: '/api/v1/projects', headers: auth(owner) }),
+      app.inject({ method: 'GET', url: '/api/v1/projects' }),
+      app.inject({ method: 'GET', url: '/api/v1/no-such-route' }),
+    ]);
+    expect(responses.map((r) => r.statusCode)).toEqual([200, 200, 401, 404]);
+    for (const res of responses) {
+      expect(res.headers, res.raw.req.url).toMatchObject({ ...COMMON, 'content-security-policy': API_CSP });
+      expect(res.headers['x-powered-by'], res.raw.req.url).toBeUndefined();
+    }
+    for (const res of responses.slice(1)) expect(res.headers['cache-control']).toBe('no-store');
+    // 개발·테스트 환경에서는 HSTS 를 보내지 않는다 (localhost 를 https 로 고정하지 않도록)
+    expect(responses[0]?.headers['strict-transport-security']).toBeUndefined();
+  });
+
+  it('API 문서(/docs)는 Swagger UI 가 자체 CSP 를 쓰므로 API CSP 만 빼고 나머지는 붙는다', async () => {
+    // /docs 는 Swagger UI 페이지로 리다이렉트할 수 있지만, 헤더는 상태 코드와 상관없이 붙는다
+    const res = await app.inject({ method: 'GET', url: '/docs' });
+    expect(res.statusCode).toBeLessThan(400);
+    expect(res.headers).toMatchObject(COMMON);
+    expect(res.headers['content-security-policy']).not.toBe(API_CSP);
+  });
+
+  it('운영 환경에서는 HSTS 를 보낸다', async () => {
+    const prod = await buildApp({ config: { ...config, nodeEnv: 'production' }, db, queue });
+    try {
+      const res = await prod.inject({ method: 'GET', url: '/health' });
+      expect(res.headers['strict-transport-security']).toBe('max-age=31536000; includeSubDomains');
+      expect(res.headers).toMatchObject({ ...COMMON, 'content-security-policy': API_CSP });
+    } finally {
+      await prod.close();
+    }
+  });
+});
