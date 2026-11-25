@@ -13,7 +13,9 @@
  *   뜻이 반대인 이름(isDisallowedHost), NextResponse.redirect(url, 303)·new URL(값, req.url) (취약 7 + 안전 5)
  * + 후속: new URL(고정 경로, 사용자 입력), 변수에 담지 않은 요청 값 검사, 우회되는 모양 검사(/\evil.com)와 출처 비교,
  *   Response.redirect·next/navigation redirect() (취약 7 + 안전 6)
- *   = 256 케이스.
+ * + 리다이렉트 if 문 검증(다른 모듈의 검사 함수는 이름만으로 믿지 않음), Next.js 입력 출처(page searchParams·서버 액션 인자),
+ *   검사 뒤 재대입 (취약 8 + 안전 4)
+ *   = 268 케이스.
  * - 취약(vulnerable): 해당 규칙이 반드시 탐지해야 하는 코드 (놓치면 FN)
  * - 안전(safe): 같은 API 를 안전하게 쓴 코드 (탐지하면 FP)
  * 실제 서비스 키처럼 보이는 문자열은 저장소 시크릿 스캐너에 걸리지 않도록 조각을 이어 만든다.
@@ -2820,5 +2822,163 @@ export default function AfterLogin() {
   const next = useSearchParams().get('next') ?? '/';
   redirect(RETURN_PATHS.includes(next) ? next : '/dashboard');
 }`,
+  ),
+
+  // ── 리다이렉트 if 문 검증, Next.js 입력 출처(page searchParams·서버 액션), 검사 뒤 재대입 ──
+  // if 문으로 허용 목록을 확인하고 벗어나면 돌아가야 검증이다
+  s(
+    'VS-REDIRECT',
+    13,
+    'routes/auth.js',
+    `
+const RETURN_PATHS = ['/dashboard', '/settings'];
+router.get('/login/done', (req, res) => {
+  const next = String(req.query.next ?? '/');
+  if (!RETURN_PATHS.includes(next)) return res.redirect('/dashboard');
+  res.redirect(next);
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    16,
+    'routes/auth.js',
+    `
+const RETURN_PATHS = ['/dashboard', '/settings'];
+router.get('/login/done', (req, res) => {
+  const next = String(req.query.next ?? '/');
+  if (!RETURN_PATHS.includes(next)) console.warn('허용되지 않은 이동 경로', next);
+  res.redirect(next);
+});`,
+  ),
+  v(
+    'VS-REDIRECT',
+    17,
+    'routes/auth.js',
+    `
+const RETURN_PATHS = ['/dashboard', '/settings'];
+router.get('/login/done', (req, res) => {
+  const next = String(req.query.next ?? '/');
+  if (RETURN_PATHS.includes(next)) return res.redirect('/dashboard');
+  res.redirect(next);
+});`,
+  ),
+  // 다른 모듈의 검사 함수는 이름(isRedirectAllowed)만으로 믿지 않는다: Juice Shop 의 것은 부분 문자열만 본다
+  v(
+    'VS-REDIRECT',
+    19,
+    'routes/redirect.js',
+    `
+const security = require('../lib/insecurity');
+router.get('/redirect', (req, res) => {
+  const to = String(req.query.to);
+  if (!security.isRedirectAllowed(to)) return res.status(406).send('허용되지 않은 주소');
+  res.redirect(to);
+});`,
+  ),
+  // 서버 컴포넌트 page 의 searchParams (Next.js 15 는 Promise), 서버 액션('use server')의 인자는 사용자 입력이다
+  v(
+    'VS-REDIRECT',
+    18,
+    'app/login/done/page.tsx',
+    `
+import { redirect } from 'next/navigation';
+
+export default async function LoginDone({ searchParams }: { searchParams: Promise<{ next?: string }> }) {
+  const { next } = await searchParams;
+  redirect(next ?? '/');
+}`,
+  ),
+  v(
+    'VS-PATH',
+    12,
+    'app/docs/page.tsx',
+    `
+import fs from 'node:fs';
+import path from 'node:path';
+
+export default function DocsPage({ searchParams }: { searchParams: { file?: string } }) {
+  const content = fs.readFileSync(path.join(process.cwd(), 'docs', searchParams.file ?? 'index.md'), 'utf8');
+  return <article>{content}</article>;
+}`,
+  ),
+  v(
+    'VS-SSRF',
+    14,
+    'app/settings/actions.ts',
+    `
+'use server';
+
+export async function testWebhook(formData: FormData) {
+  const url = String(formData.get('webhookUrl'));
+  const res = await fetch(url, { method: 'POST', body: JSON.stringify({ text: '연결 테스트' }) });
+  return { status: res.status };
+}`,
+  ),
+  v(
+    'VS-SQLI',
+    7,
+    'app/posts/actions.ts',
+    `
+'use server';
+import { pool } from '@/lib/db';
+
+export async function deletePost(postId: string) {
+  await pool.query('DELETE FROM posts WHERE id = ' + postId);
+}`,
+  ),
+  s(
+    'VS-REDIRECT',
+    14,
+    'app/login/done/page.tsx',
+    `
+import { redirect } from 'next/navigation';
+
+const RETURN_PATHS = ['/dashboard', '/settings'];
+
+export default async function LoginDone({ searchParams }: { searchParams: Promise<{ next?: string }> }) {
+  const { next = '/dashboard' } = await searchParams;
+  redirect(RETURN_PATHS.includes(next) ? next : '/dashboard');
+}`,
+  ),
+  s(
+    'VS-SSRF',
+    12,
+    'app/settings/actions.ts',
+    `
+'use server';
+
+const ALLOWED_HOSTS = new Set(['hooks.slack.com', 'discord.com']);
+
+export async function testWebhook(formData: FormData) {
+  const target = new URL(String(formData.get('webhookUrl')));
+  if (!ALLOWED_HOSTS.has(target.hostname)) return { error: '허용되지 않은 주소' };
+  const res = await fetch(target, { method: 'POST', body: JSON.stringify({ text: '연결 테스트' }) });
+  return { status: res.status };
+}`,
+  ),
+  // 검사한 뒤 같은 멤버에 다른 값을 넣으면 검증이 아니다 (검사 전에 정리하는 것은 괜찮다)
+  v(
+    'VS-PATH',
+    13,
+    'routes/docs.js',
+    `
+const DOCS = ['terms.pdf', 'privacy.pdf'];
+app.get('/docs', (req, res) => {
+  if (!DOCS.includes(req.query.file)) return res.sendStatus(404);
+  if (req.query.lang) req.query.file = req.query.lang + '/' + req.query.file;
+  res.send(fs.readFileSync(path.join(__dirname, 'docs', req.query.file)));
+});`,
+  ),
+  s(
+    'VS-PATH',
+    13,
+    'routes/docs.js',
+    `
+const DOCS = ['terms.pdf', 'privacy.pdf'];
+app.get('/docs', (req, res) => {
+  req.query.file = String(req.query.file ?? '').trim();
+  if (!DOCS.includes(req.query.file)) return res.sendStatus(404);
+  res.send(fs.readFileSync(path.join(__dirname, 'docs', req.query.file)));
+});`,
   ),
 ];
