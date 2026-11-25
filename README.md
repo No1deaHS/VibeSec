@@ -1,6 +1,52 @@
 # VibeSec (바이브섹)
 
-AI 보조 코딩(Cursor·Copilot 등)으로 만든 코드의 보안 취약점을 점검하고, 안전한 리팩토링 코드를 추천하는 웹 서비스입니다.
+**AI 보조 코딩(바이브 코딩)으로 만든 코드를 올리면, 정적 분석(AST)과 AI(Claude)가 보안 취약점을 찾아 판정하고 고친 코드까지 추천하는 웹 서비스입니다.**
+
+| | |
+|---|---|
+| 서비스 주소 | **https://52.62.183.20.sslip.io** |
+| API 문서 (Swagger) | https://52.62.183.20.sslip.io/docs |
+| 사용법 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) |
+
+## 핵심 기능
+
+| 기능 | 내용 |
+|---|---|
+| **1. 코드 업로드 → 보안 스캔** | 폴더·파일·zip 을 고르거나 코드를 붙여 넣으면 바로 접수(202)하고 워커가 분석합니다. `.gitignore` 로 커밋되지 않는 파일은 빼고, 코드 규칙 16종 + 의존성 규칙 2종(OWASP Top 10 2021)으로 점검합니다. 진행 단계는 실시간으로 보입니다 |
+| **2. AI 판정과 수정 코드 추천** | 정적 분석이 넓게 잡은 후보를 Claude 가 실제로 취약한지 판정해 오탐을 거르고, 고친 코드를 추천합니다. 추천 코드는 원래 자리에 넣어 같은 규칙으로 다시 검사하며, 원하는 방향으로 다시 만들 수 있습니다 |
+| **3. 결과·피드백·보고서** | 보안 점수·심각도, 코드 하이라이팅, 원본 ↔ 추천 비교, 채택·오탐 신고, 프로젝트별 점수 추이, HTML·SARIF 보고서 |
+| **4. GitHub PR 연동** | GitHub App 을 설치한 저장소에서 PR 이 열리거나 커밋이 추가되면 바뀐 파일만 스캔해 결과 요약을 PR 코멘트로 남기고, 다음 커밋부터는 같은 코멘트를 갱신합니다 |
+
+## 성과 지표
+
+2026-11-26 기준(main). 측정 방법과 기록은 [docs/ACCURACY.md](docs/ACCURACY.md)·[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 에 있습니다.
+
+| 지표 | 목표 | 결과 | 확인 방법 |
+|---|---|---|---|
+| REST API | 15개 이상 | **29개** (Swagger 에 한국어 설명) | [API 목록](#api-목록), `/docs` |
+| 탐지 취약점 유형 | 10종 이상 | **18종** (코드 16 + 의존성 2, OWASP Top 10 2021 분류) | [탐지 규칙](#탐지-규칙) |
+| 탐지 정확도: 내부 벤치마크 | 80% 이상 | **276건** Precision·Recall **100%** | `npm run benchmark` (CI 게이트) |
+| 탐지 정확도: 외부 검증 (Juice Shop·NodeGoat·DVNA) | 80% 이상 | Recall **32/32 (100%)** · Precision 정적 단계 **85.7%** → AI 판정 후 **100%** | `npm run validate:external` |
+| 조회 API 응답 시간 | p95 500ms 이하 | p95 **15ms 이내** (스캔 200개·취약점 2만 건) | `npm run perf` |
+| 테스트 | — | **523개** (backend 464 + frontend 59), PR 마다 CI | `npm test` |
+| 배포 | 배포 URL | AWS Lightsail 한 대, docker compose + Caddy(HTTPS) | [docs/DEPLOY.md](docs/DEPLOY.md) |
+
+## 문서
+
+| 문서 | 읽는 사람 | 내용 |
+|---|---|---|
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | 서비스 사용자 | 가입, 업로드(폴더·zip), 결과 읽는 법, 추천 채택·오탐 신고, 보고서, GitHub PR 연동, 외부 전송·데이터 처리 |
+| [Swagger `/docs`](https://52.62.183.20.sslip.io/docs) | API 사용자 | API 29개의 요청·응답 스키마와 한국어 설명 (로컬: `http://localhost:4000/docs`) |
+| 이 README 아래 | 개발자 | 기능 상세, 구조, 실행 방법, API 목록, 데이터 모델, 탐지 규칙, 테스트, 보안 설계, 향후 과제 |
+| [docs/ACCURACY.md](docs/ACCURACY.md) | 개발자·평가자 | 탐지 정확도: 내부 벤치마크, 외부 검증 시점별 기록, 정답 정정, AI 판정 포함 측정과 비용 |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | 개발자 | 성능 측정 방법(`npm run perf`)과 12주차 결과 |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | 운영자 | 서버 준비, 첫 배포, 업데이트, 롤백, 백업 복구 |
+| [docs/GITHUB_APP.md](docs/GITHUB_APP.md) | 운영자 | GitHub App 만들기, 서버 설정, 실서버 점검 |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | 팀 | 인수인계: 진행 현황, 작업 규칙, 남은 일 |
+
+---
+
+## 기능 상세
 
 **MVP 범위**: 코드 업로드 → 비동기 보안 스캔 → 결과 조회 (end-to-end)
 
@@ -53,7 +99,7 @@ GitHub ──Webhook──▶ API: 서명 검증 → webhook_events 기록 → �
 | `backend/src/github` | GitHub App: API 클라이언트(App JWT·설치 토큰, `client.ts`), Webhook 서명 검증·이벤트 해석(`webhook.ts`), PR 파일 내려받기·스캔·코멘트(`pr-scan.ts`, `comment.ts`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 276건) |
-| `backend/scripts` | 벤치마크 표, 외부 검증, self-scan, 성능 측정(`perf/`, [성능](#성능)) |
+| `backend/scripts` | 벤치마크 표, 외부 검증, self-scan, 성능 측정(`perf/`, [docs/PERFORMANCE.md](docs/PERFORMANCE.md)) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -93,9 +139,11 @@ npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프�
 
 ---
 
-## API (15개, 기본 경로 `/api/v1`)
+## API 목록
 
-Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
+29개 (MVP 15 + 2차 범위 8 + GitHub 연동 6), 기본 경로 `/api/v1`. 요청·응답 스키마와 설명은 Swagger(OpenAPI 3): 운영 https://52.62.183.20.sslip.io/docs · 로컬 `http://localhost:4000/docs`
+
+**MVP API (15개)**
 
 | # | Method | Path | 기능 | 인증 |
 |---|---|---|---|---|
@@ -150,7 +198,9 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 ---
 
-## 데이터 모델 (4개 테이블)
+## 데이터 모델
+
+12개 테이블 (MVP 4 + 2차 범위 3 + GitHub 연동 5). MVP 테이블:
 
 | 테이블 | 존재 이유 |
 |---|---|
@@ -183,7 +233,9 @@ GitHub 연동에서 추가한 테이블 (`008_github_app.sql`):
 
 ---
 
-## 탐지 규칙 (코드 16종 + 의존성 2종, OWASP Top 10 2021)
+## 탐지 규칙
+
+코드 규칙 16종 + 의존성 규칙 2종 = 18종, OWASP Top 10 2021 분류. 규칙별 위험 시나리오·안전한 코드는 서비스의 **보안 가이드**(`/rules`)에서 볼 수 있습니다.
 
 | 코드 | 취약점 | OWASP | CWE | 기본 심각도 |
 |---|---|---|---|---|
@@ -224,7 +276,7 @@ GitHub 연동에서 추가한 테이블 (`008_github_app.sql`):
 
 ---
 
-## 성과 지표
+## 성과 지표 측정
 
 | 지표 | 정의 | 측정 |
 |---|---|---|
@@ -233,120 +285,14 @@ GitHub 연동에서 추가한 테이블 (`008_github_app.sql`):
 
 보조 지표: 오탐 신고율(실사용 정확도), 스캔 완료율(운영 지표).
 
-현재 벤치마크 결과: 코드 규칙 16종 · 276건 · Precision 100% · Recall 100% (의존성 규칙 2종은 외부 데이터라 제외, 가짜 OSV·npm 응답으로 단위·통합 테스트).
-> ⚠ 벤치마크 샘플은 탐지 규칙과 같은 작성자가 만들었으므로 내부 측정치입니다. 그래서 아래 외부 검증을 함께 봅니다.
-
-### 외부 검증 (공개 취약 프로젝트)
-
-`npm run validate:external` — OWASP Juice Shop·NodeGoat·DVNA 를 고정 커밋으로 내려받아(`.cache/external`, 코드는 실행하지 않음) 서비스 업로드와 같은 기준(512KB 이하 파일)으로 정적 분석 단계를 측정합니다 (`--ai` 를 붙이면 AI 판정 후 수치도 함께, 아래 참고).
-
-- **Recall 정답**: 각 프로젝트가 스스로 밝힌 취약점 (Juice Shop 의 `vuln-code-snippet` 표시·챌린지 목록, NodeGoat 튜토리얼, DVNA `docs/solution`). 측정 시점별로 묶어 따로 셉니다: 처음 정답 17건 → VS-NOSQL 추가분 4건 → DVNA 추가분 10건 → VS-XXE 추가분 1건. 출처는 `scripts/external/labels.ts` 에 함께 기록
-- **Precision**: 모든 탐지를 TP/FP 로 판정한 기록 기준. 새 탐지는 "판정 대기"로 표시되어 확인 후 기록에 추가
-
-| 시점 | Recall | Precision (시크릿 외) | Precision (시크릿) | Precision (전체) |
-|---|---|---|---|---|
-| 1차 측정 | 11/17 = 64.7% | 66.7% | 14.6% | 21.3% |
-| 1차 개선 | 16/17 = 94.1% | 70.9% | 100% | 81.2% |
-| 2차 개선 | 17/17, NoSQL 포함 21/21 | 82.8% | 100% | 88.3% |
-| DVNA 추가 직후 (개선 전) | 26/31 = 83.9% (DVNA 5/10) | 84.1% | 100% | 88.9% |
-| 3차 개선 | 31/31 (DVNA 10/10) | 86.3% | 100% | 90.3% |
-| 4차 개선 (정답 정정 전) | 32/32 = 100% (XXE 포함) | 88.6% | 100% | 92.0% |
-| 정답 정정 (현재, 정적 단계) | **32/32 = 100%** | **81.0%** (64/79) | **97.0%** (32/33) | **85.7%** (96/112) |
-| 현재 + AI 판정 (Opus 5.5) | **32/32 = 100%** | **100%** (62/62) | **100%** (19/19) | **100%** (81/81) |
-
-1차 개선: 테스트·번역 파일의 이름 기반 시크릿 제외, 요청 객체 구조 분해(`({ query }: Request, res)`) 추적, Angular `bypassSecurityTrust*`, 알고리즘을 고정하지 않은 JWT 검증(express-jwt·jws·공개 키), 템플릿 `autoescape: false`.
-2차 개선: VS-NOSQL 규칙 추가(요청 본문·쿼리 값을 그대로 넣은 MongoDB 조건, `$where` 문자열 결합), vm 샌드박스 안의 eval 계열 함수·`notevil`·`safe-eval` 실행 탐지, if 문 검증 인식(`if (!file.includes('/'))`·정규화 경로의 `startsWith` 조기 반환·`typeof x === 'string'`), 배열 리터럴 허용 목록 조건식(`['jpg', 'png'].includes(ext) ? ext : 'jpg'`).
-3차 개선: `.ejs` 템플릿 분석(`<%- %>` 원문 출력, `<script>` 안 템플릿 태그 처리), 서명·암호 키 자리의 고정 문자열(`session({ secret: 'keyboard cat' })`·`cookieParser('…')`·`createHmac(…, '…')`), `mathjs.eval`(v6 이전 API, 구버전 수식 RCE).
-4차 개선: VS-XXE 규칙 추가(libxmljs `noent`·`dtdload`), Handlebars `{{{ }}}`·Pug `!{}`/`!=`·Nunjucks·swig `| safe` 원문 출력, 숫자·고정 상수로만 만든 eval 식 제외(캡차 계산식), 측정에도 서비스와 같은 512KB 기준 적용(번들된 three.js 제외).
-정답 정정 (2026-11-25): AI 판정 단계 측정에서 REJECTED 된 TP 를 코드와 다시 대조해 보니, TP 로 기록한 7건이 실제로는 정적 오탐이었습니다. 탐지 결과는 그대로이고 판정 기록(`scripts/external/labels.ts`)만 TP → FP 로 고쳤으므로, 정적 단계 Precision 이 92.0% → 85.7% 로 내려갔습니다 (TP 103 → 96, FP 9 → 16). Recall 은 그대로입니다.
-
-| 정정한 탐지 | 건수 | 처음 기록 | 다시 확인한 내용 |
-|---|---|---|---|
-| Juice Shop `routes/vulnCodeFixes.ts`·`vulnCodeSnippet.ts` VS-PATH | 4 | `req.body.key` 로 `../` 경로 조작 가능 | `readFixes` 는 codefixes 폴더의 실제 파일명 중 `${key}_` 로 시작하는 것만, `retrieveCodeSnippet` 은 등록된 챌린지 키만 돌려주고 없으면 404. 파일명·키에 `/` 가 없어 `../` 는 싱크에 닿지 못함 |
-| Juice Shop `codefixes/iacLeakedKeyChallenge_1.tf:170` VS-SECRET | 1 | 개인 키 하드코딩 (키가 든 다른 .tf 와 정규식 하나로 묶여 있었음) | `private_key = var.tls_private_key` — 리터럴이 아니라 변수 참조 |
-| DVNA `adminusers.ejs:40`·`products.ejs:49` VS-XSS | 2 | 바로 아래 줄의 정답(41·50행)이 ±3줄 창에 걸려 TP 로 셈 | 출력하는 값이 DB 자동 증가 정수 id 라 스크립트를 넣을 수 없음. 판정 기록에 줄 단위 항목(`line`)을 추가해 창보다 먼저 보게 함 |
-
-정정 후 정적 오탐 16건은 문맥 판단이 필요한 유형 9건(서버가 만든 SVG, 챌린지 판정용 jwt.decode, 체크섬용 MD5, 빌드 스크립트, 테스트 코드 등)과 위 7건입니다. 정적 단계 수치라 실제 스캔에서는 AI 검증이 한 번 더 거르며, AI 판정에서 16건 모두 걸러졌습니다 (아래).
-
-#### AI 판정까지 포함한 측정 (`--ai`)
-
-`npm run validate:external -- --ai` — 위 정적 탐지를 서비스 워커와 같은 방식(시크릿을 가린 취약 구간·주변 문맥, 입력이 같은 탐지는 한 번만, 추천 코드 재검사, 심각도·신뢰도 순 상한, 동시 3개)으로 실제 AI 검증기(`src/pipeline/ai-verifier.ts`)에 보내고, 같은 정답 기준(`scripts/external/labels.ts`)으로 AI 가 REJECTED 로 판정한 탐지를 뺀 Precision·Recall 을 정적 단계 수치와 나란히 출력합니다. 판정 실패(UNVERIFIED)·상한 밖 탐지는 서비스에서처럼 탐지로 남깁니다. 정적 오탐이 하나하나 걸러졌는지, AI 가 걸러 낸 실제 취약점(TP)이 있는지도 건별로 보여 줍니다.
-
-- `ANTHROPIC_API_KEY` 필요 (환경 변수 또는 루트 `.env`, 모델은 `AI_MODEL`). 없으면 예상 호출 수·토큰·비용만 안내하고 종료 코드 1
-- `--max-ai-calls <n>`: 검증 묶음 호출 상한 (기본 150, 묶음당 재요청 포함 최대 2회 요청) · `--dry-run`: 부르지 않고 계획·예상 비용만 · `--ai-fresh`: 저장된 판정 무시
-- 받은 판정은 `.cache/external/ai-verdicts.json` 에 모델별로 저장해, 다시 실행하면 판정을 받지 못한 묶음(UNVERIFIED)만 다시 부릅니다 (실제 사용 토큰·비용도 출력)
-
-**측정 결과 (2026-11-25, claude-opus-5-5 · effort medium)**: 탐지 112건 → 검증 묶음 109개, CONFIRMED 81건 · REJECTED 31건 · UNVERIFIED 0건. 위 표의 마지막 행이며, 정답 정정 전후 모두 같은 수치입니다 (정정한 7건은 AI 가 REJECTED 로 판정한 탐지).
-
-- **정적 오탐 16건은 모두 REJECTED** 로 걸러졌습니다 (정정 전 기준으로도 9건 모두).
-- **알려진 취약점 32건은 모두 남아 Recall 은 떨어지지 않았습니다.** 다만 TP 로 기록한 탐지 96건 중 15건이 REJECTED 되어 TP 탐지는 81건(84.4%)이 남았습니다 (정정 전 기준 103건 중 22건, 78.6%). 15건을 코드와 대조한 결과:
-
-| 분류 | 건수 | 내용 | 판단 |
-|---|---|---|---|
-| 지금 코드로는 악용 불가 | 2 | 항상 참인 조건 뒤라 실행되지 않는 SQL 결합 (`unionSqlInjectionChallenge_3`) · 작성자 조건 때문에 자기 리뷰만 바뀌는 NoSQL 연산자 주입 (`forgedReviewChallenge_2_correct`) | 기준 차이. AI 설명에 근본 수정(바인드 파라미터·타입 검사) 권고는 남음 |
-| 데모·시드·테스트 자격 증명 | 13 | Juice Shop `users.yml` 시드 비밀번호 5건 · `login.ts` 챌린지 정답 비교값 5건 · NodeGoat `db-reset.js` 시드 2건 · 테스트용 ZAP API 키 1건 | 기준 차이. AI 가 "교육용 앱의 공개 데모 데이터"라는 프로젝트 맥락으로 판단 (아래 향후 과제) |
-
-- **실제 비용**: 시험 실행 10묶음 + 나머지 101묶음 = 요청 139회 (재요청 약 25%), 입력 214,845 · 출력 95,005 토큰, **약 $2.76**, 약 6분 30초. 요청당 평균 입력 약 1,550 · 출력 약 680 토큰
-- **예상 비용** (`--dry-run`, 위 실측으로 보정, 109묶음 기준): Opus 5.5 약 $2.3~3.6 · Sonnet 5.5 약 $1.2~1.8 (Sonnet 은 thinking 양이 달라 실측과 차이가 날 수 있음)
-
-### 향후 과제
-
-- **Terraform·HCL 변수 참조를 시크릿으로 잡는 정적 오탐**: `private_key = var.tls_private_key` 처럼 값이 리터럴이 아닌 변수 참조(`var.`·`local.`·`module.` 등)도 VS-SECRET 으로 탐지합니다 (외부 검증 `iacLeakedKeyChallenge_1.tf:170`). 리터럴 값만 시크릿으로 보도록 고치고 벤치마크에 안전 사례를 추가할 예정입니다.
-- **AI 의 시크릿 판정을 보수적으로**: 외부 검증에서 데모·시드 자격 증명 13건이 "교육용 앱의 공개 데모 데이터"라는 이유로 REJECTED 되었습니다. 일반 서비스 코드에서도 같은 이유로 걸러질 수 있으므로, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)과 일반 서비스 코드의 하드코딩 비밀번호는 "데모·예시"라는 이유만으로 REJECTED 하지 못하게 할 예정입니다 (프롬프트 지침 또는 판정 후 규칙). 테스트 파일·명확한 플레이스홀더(`changeme`·`xxx` 등)는 지금처럼 거릅니다. 일반 서비스 코드처럼 보이는 seed 비밀번호 사례로 바꾸기 전후 판정을 비교합니다 (실제 API 호출 필요).
-- **배포 자동화(CI/CD)**: 지금은 서버에서 `git pull` → `docker compose up -d --build` 를 직접 실행합니다 ([docs/DEPLOY.md](docs/DEPLOY.md)). 다음 단계로 GitHub Actions 에서 이미지를 빌드해 레지스트리에 올리고 서버가 받아 교체하게 할 예정입니다. 그러면 서버에서 빌드하지 않아 메모리 부담도 없어집니다.
-- **GitHub 연동 다음 단계**: PR 스캔·요약 코멘트까지 구현했습니다 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)). 이어서 GitHub OAuth 로그인(지금은 이메일 가입만), push(브랜치) 이벤트 스캔(지금은 PR 만), Check Runs·코드 줄 단위 리뷰 주석(지금은 PR 당 요약 코멘트 하나), SARIF 를 GitHub Code Scanning 에 자동 업로드(지금은 보고서로 SARIF 를 내려받아 직접 올림)를 할 예정입니다.
-- **설치 연결 확인 강화**: Setup URL 의 `installation_id` 는 위조할 수 있어 지금은 일회용 state·GitHub 에서 설치 확인·"연결 버튼을 누른 뒤 설치된 것만"·"먼저 연결한 계정만"으로 막습니다. GitHub 가 권하는 방법(설치한 사람의 user access token 으로 그 설치에 접근할 수 있는지 확인)은 OAuth 가 필요해 OAuth 로그인과 함께 넣을 예정입니다. 그러면 조직 소유자가 나중에 승인한 설치도 연결할 수 있습니다.
-- **PR 스캔의 전체 맥락**: 바뀐 파일만 내려받으므로 바뀌지 않은 파일에 있는 설정(예: 다른 마이그레이션에서 켠 RLS)을 함께 보지 못합니다. 필요한 관련 파일만 더 내려받는 방식을 성능과 함께 검토합니다. 탐지 규칙 자체의 변경은 이번 연동에 포함하지 않았습니다.
-- **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
-- **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
-- **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
-- **성능 다음 단계**: 12주차 측정에서 개선이 필요한 API 가 없어([성능](#성능)) 다음은 하지 않았습니다.
-  - 캐시(Redis 등) 도입과 서버 사양 변경: 조회 API 의 p95 가 15ms 안팎이라 지금은 필요 없습니다.
-  - 프런트엔드 성능과 운영 서버(Lightsail 2vCPU) 측정: 이번에는 로컬 PC 에서 백엔드만 쟀습니다.
-  - `GET /metrics`: 요청할 때마다 그 사용자의 취약점 전체를 집계합니다(2만 건에 약 13ms, 순차 스캔). 사용자당 취약점이 수십만 건 규모가 되면 다시 측정하고 집계 테이블이나 캐시를 검토합니다.
-  - 스캔 처리: 파일 300개에 약 2.5초가 걸리고, 그중 AST 분석은 약 0.5초입니다(분석만 따로 잼). 나머지는 주로 파일 상태와 취약점을 한 행씩 쓰는 DB 쿼리로 보입니다. 처리 시간이 문제가 되면 한 번에 묶어 쓰도록(`unnest`) 바꿉니다.
+- **내부 벤치마크**: 코드 규칙 16종 · 276건 · Precision·Recall 100% (`npm run benchmark`, CI 게이트: 10종 이상·둘 다 80% 이상). 규칙과 같은 작성자가 만든 사례라 내부 측정치이므로 외부 검증을 함께 봅니다.
+- **외부 검증**: OWASP Juice Shop·NodeGoat·DVNA 를 고정 커밋으로 내려받아 정적 분석합니다 (코드는 실행하지 않음). Recall **32/32**, Precision 정적 단계 **85.7%** (96/112) → AI 판정 후 **100%** (81/81, Opus 5.5, 실제 비용 약 $2.76). 시점별 기록·정답 정정·AI 가 거른 탐지 분석은 [docs/ACCURACY.md](docs/ACCURACY.md).
 
 ---
 
 ## 성능
 
-`npm run perf`(backend)는 PostgreSQL·Redis 컨테이너가 떠 있어야 합니다.
-- **하는 일**: 테스트 DB(이름이 `_test`로 끝나는 DB만)를 비우고 고정 시드 데이터를 넣은 뒤, 조회 API의 p50·p95와 업로드 스캔 처리 시간을 Markdown 표로 출력합니다.
-- **넣는 데이터**: 사용자 1, 프로젝트 5, 스캔 200, 파일 7,097, 취약점 20,000
-- **같은 표가 나오는 이유**: 데이터, 요청 순서, 횟수가 고정입니다. 다시 돌려도 행 수와 응답 크기는 똑같고, 시간만 실행마다 ±10% 안팎에서 달라집니다.
-- **조회 API 재는 법**: 실제 HTTP(127.0.0.1)로 요청을 하나씩 보냅니다. 예열 20회 뒤 200회를 잽니다. 취약점 목록은 취약점이 가장 많은 스캔(899건)으로 잽니다.
-- **스캔 처리 시간 재는 법**: 벤치마크 사례로 만든 파일 10·100·300개(JS/TS는 파일당 약 3KB)를 올립니다. AI와 의존성 점검은 끕니다. 크기마다 3회 돌려 중앙값을 냅니다.
-- **고치는 기준**: p95가 500ms를 넘는 API만 고칩니다. 원인은 EXPLAIN ANALYZE로 확인하고, 인덱스는 새 마이그레이션으로 추가합니다.
-
-### 12주차 측정 결과: 개선 불필요
-
-2026-11-25에 로컬 PC(Ryzen 7 9700X, Node 24, PostgreSQL 16 Docker)에서 쟀습니다. 모든 조회 API의 p95가 15ms 이내여서 인덱스와 쿼리는 바꾸지 않았습니다. 같은 조건으로 두 번 돌린 값입니다.
-
-| API | 조건 | 응답 행 / 전체 | p50 (1차 · 2차) | p95 (1차 · 2차) |
-|---|---|---|---|---|
-| `GET /scans` | 1쪽 (20개) | 20 / 200 | 1.7 · 1.6 ms | 2.0 · 2.1 ms |
-| `GET /scans` | 프로젝트·상태 필터 | 20 / 40 | 1.6 · 1.5 ms | 2.1 · 1.9 ms |
-| `GET /scans` | 마지막 쪽 (page=10) | 20 / 200 | 1.6 · 1.5 ms | 1.9 · 1.9 ms |
-| `GET /scans/{id}/vulnerabilities` | 필터 없음 | 20 / 771 | 4.3 · 4.0 ms | 5.5 · 5.5 ms |
-| `GET /scans/{id}/vulnerabilities` | `severity=CRITICAL,HIGH` | 20 / 571 | 4.1 · 4.0 ms | 5.3 · 5.4 ms |
-| `GET /scans/{id}/vulnerabilities` | `owasp=A03` | 20 / 222 | 3.9 · 3.8 ms | 5.2 · 4.8 ms |
-| `GET /scans/{id}/vulnerabilities` | `path=src/routes/` | 20 / 43 | 3.1 · 3.0 ms | 4.1 · 4.3 ms |
-| `GET /scans/{id}/vulnerabilities` | `includeRejected`·`size=100`·마지막 쪽 | 99 / 899 | 7.0 · 6.6 ms | 9.9 · 8.6 ms |
-| `GET /projects/{id}` | 스캔 40개 프로젝트 | - | 3.2 · 3.1 ms | 4.5 · 3.7 ms |
-| `GET /metrics` | 취약점 20,000건 집계 | - | 11.8 · 10.8 ms | 14.4 · 13.0 ms |
-
-- **`/metrics` 첫 호출**: 141 · 143 ms 걸립니다. 프로세스마다 한 번 벤치마크 276건을 계산해 두기 때문이고, 그 뒤 호출은 위 표와 같습니다.
-- **가장 느린 두 쿼리의 EXPLAIN ANALYZE**:
-  - `/metrics` 집계(13.3ms): 사용자 한 명이 취약점을 전부 가진 조건이라 `vulnerabilities`를 순차 스캔하고 `scans`와 해시 조인합니다. 행을 다 읽어야 하는 집계라 인덱스로 줄일 여지가 없습니다.
-  - 취약점 목록(2.9ms): `vulnerabilities_scan_severity_idx`로 그 스캔의 899행만 읽고, 상위 20개만 정렬(top-N heapsort)합니다.
-
-| 업로드 파일 수 | 크기 | 탐지 수 | 업로드 응답 (POST→202) | 대기→완료 (1차 · 2차) | 파일당 |
-|---|---|---|---|---|---|
-| 10 | 22.3 KB | 5 | 17 · 18 ms | 122 · 110 ms | 약 11~12 ms |
-| 100 | 273.4 KB | 54 | 24 · 20 ms | 873 · 892 ms | 약 9 ms |
-| 300 | 826.8 KB | 160 | 38 · 36 ms | 2,465 · 2,514 ms | 약 8 ms |
-
-대기(QUEUED→RUNNING)는 15~32ms로, 처리 시간 대부분은 워커의 분석·저장입니다. 줄일 수 있는 곳은 위 향후 과제에 적었습니다.
+`npm run perf`(backend)가 테스트 DB 에 고정 데이터(사용자 1·프로젝트 5·스캔 200·취약점 20,000)를 넣고 조회 API 의 p50·p95 와 업로드 스캔 처리 시간을 표로 출력합니다. 12주차 측정에서 모든 조회 API 의 p95 가 15ms 이내(기준 500ms)라 인덱스·쿼리는 바꾸지 않았고, AI 를 끈 업로드 스캔은 파일 300개에 약 2.5초였습니다. 측정 방법·결과 표·EXPLAIN ANALYZE 요약은 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ---
 
@@ -359,7 +305,7 @@ npm run benchmark   # 탐지 정확도 표
 npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처음 실행 시 내려받기)
 npm run validate:external -- --ai --dry-run   # AI 판정 단계의 예상 호출 수·비용만 (API 호출 없음)
 npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
-npm run perf        # 성능 측정 표 (테스트 DB 를 비우고 고정 데이터로 측정, 위 성능 절)
+npm run perf        # 성능 측정 표 (테스트 DB 를 비우고 고정 데이터로 측정, docs/PERFORMANCE.md)
 npm run lint && npm run typecheck
 ```
 
@@ -403,3 +349,22 @@ npm run lint && npm run typecheck
 - SQL 은 모두 바인딩 파라미터, 정렬·필터는 허용 목록
 - 오류 응답에 내부 예외 메시지를 노출하지 않음 (워커 실패도 오류 종류만 기록)
 - GitHub 연동: Webhook 은 받은 바이트 그대로 HMAC-SHA256 을 상수 시간 비교, App private key·Webhook secret 은 서버 `.env.production` 에만 두고 로그에 남기지 않음, 설치 토큰은 PR 마다 그 저장소·최소 권한(contents 읽기·pull_requests 쓰기)으로 좁혀 받음, PR 코드는 실행하지 않고 정적 분석만(포크 PR 포함), PR 코멘트에는 코드 없이 점수·개수·규칙·위치만, 사용자당 시간당 PR 스캔 한도. 자세한 내용은 [docs/GITHUB_APP.md](docs/GITHUB_APP.md) 11장
+
+---
+
+## 향후 과제
+
+- **Terraform·HCL 변수 참조를 시크릿으로 잡는 정적 오탐**: `private_key = var.tls_private_key` 처럼 값이 리터럴이 아닌 변수 참조(`var.`·`local.`·`module.` 등)도 VS-SECRET 으로 탐지합니다 (외부 검증 `iacLeakedKeyChallenge_1.tf:170`). 리터럴 값만 시크릿으로 보도록 고치고 벤치마크에 안전 사례를 추가할 예정입니다.
+- **AI 의 시크릿 판정을 보수적으로**: 외부 검증에서 데모·시드 자격 증명 13건이 "교육용 앱의 공개 데모 데이터"라는 이유로 REJECTED 되었습니다. 일반 서비스 코드에서도 같은 이유로 걸러질 수 있으므로, 실제 키 형식(GitHub·AWS·Stripe 토큰, PEM 개인 키 등)과 일반 서비스 코드의 하드코딩 비밀번호는 "데모·예시"라는 이유만으로 REJECTED 하지 못하게 할 예정입니다 (프롬프트 지침 또는 판정 후 규칙). 테스트 파일·명확한 플레이스홀더(`changeme`·`xxx` 등)는 지금처럼 거릅니다. 일반 서비스 코드처럼 보이는 seed 비밀번호 사례로 바꾸기 전후 판정을 비교합니다 (실제 API 호출 필요).
+- **배포 자동화(CI/CD)**: 지금은 서버에서 `git pull` → `docker compose up -d --build` 를 직접 실행합니다 ([docs/DEPLOY.md](docs/DEPLOY.md)). 다음 단계로 GitHub Actions 에서 이미지를 빌드해 레지스트리에 올리고 서버가 받아 교체하게 할 예정입니다. 그러면 서버에서 빌드하지 않아 메모리 부담도 없어집니다.
+- **GitHub 연동 다음 단계**: PR 스캔·요약 코멘트까지 구현했습니다 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)). 이어서 GitHub OAuth 로그인(지금은 이메일 가입만), push(브랜치) 이벤트 스캔(지금은 PR 만), Check Runs·코드 줄 단위 리뷰 주석(지금은 PR 당 요약 코멘트 하나), SARIF 를 GitHub Code Scanning 에 자동 업로드(지금은 보고서로 SARIF 를 내려받아 직접 올림)를 할 예정입니다.
+- **설치 연결 확인 강화**: Setup URL 의 `installation_id` 는 위조할 수 있어 지금은 일회용 state·GitHub 에서 설치 확인·"연결 버튼을 누른 뒤 설치된 것만"·"먼저 연결한 계정만"으로 막습니다. GitHub 가 권하는 방법(설치한 사람의 user access token 으로 그 설치에 접근할 수 있는지 확인)은 OAuth 가 필요해 OAuth 로그인과 함께 넣을 예정입니다. 그러면 조직 소유자가 나중에 승인한 설치도 연결할 수 있습니다.
+- **PR 스캔의 전체 맥락**: 바뀐 파일만 내려받으므로 바뀌지 않은 파일에 있는 설정(예: 다른 마이그레이션에서 켠 RLS)을 함께 보지 못합니다. 필요한 관련 파일만 더 내려받는 방식을 성능과 함께 검토합니다. 탐지 규칙 자체의 변경은 이번 연동에 포함하지 않았습니다.
+- **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
+- **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
+- **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
+- **성능 다음 단계**: 12주차 측정에서 개선이 필요한 API 가 없어([docs/PERFORMANCE.md](docs/PERFORMANCE.md)) 다음은 하지 않았습니다.
+  - 캐시(Redis 등) 도입과 서버 사양 변경: 조회 API 의 p95 가 15ms 안팎이라 지금은 필요 없습니다.
+  - 프런트엔드 성능과 운영 서버(Lightsail 2vCPU) 측정: 이번에는 로컬 PC 에서 백엔드만 쟀습니다.
+  - `GET /metrics`: 요청할 때마다 그 사용자의 취약점 전체를 집계합니다(2만 건에 약 13ms, 순차 스캔). 사용자당 취약점이 수십만 건 규모가 되면 다시 측정하고 집계 테이블이나 캐시를 검토합니다.
+  - 스캔 처리: 파일 300개에 약 2.5초가 걸리고, 그중 AST 분석은 약 0.5초입니다(분석만 따로 잼). 나머지는 주로 파일 상태와 취약점을 한 행씩 쓰는 DB 쿼리로 보입니다. 처리 시간이 문제가 되면 한 번에 묶어 쓰도록(`unnest`) 바꿉니다.
