@@ -37,6 +37,7 @@ import {
   OUT_OF_SCOPE,
   PROJECTS,
   TRIAGE,
+  type Triage,
   VULN_GROUPS,
 } from './external/labels.js';
 
@@ -119,22 +120,29 @@ function scan(project: ExternalProject): { files: number; findings: Located[] } 
   return { files, findings };
 }
 
+const triageMatches = (t: Triage, f: Located) =>
+  t.project === f.project &&
+  t.rule === f.ruleCode &&
+  (typeof t.path === 'string' ? t.path === f.path : t.path.test(f.path)) &&
+  (t.line === undefined || t.line === f.startLine);
+
+/** 줄까지 지정한 판정 기록: 정답 줄 근처라 창에 걸리지만 그 취약점이 아닌 탐지 (정답 목록보다 먼저 본다) */
+const lineTriageOf = (f: Located) => TRIAGE.find((t) => t.line !== undefined && triageMatches(t, f));
+
 const hits = (k: KnownVuln, f: Located) =>
   f.project === k.project &&
   f.ruleCode === k.rule &&
   f.path === k.path &&
-  Math.abs(f.startLine - k.line) <= LINE_WINDOW;
+  Math.abs(f.startLine - k.line) <= LINE_WINDOW &&
+  !lineTriageOf(f);
 
 const ALL_KNOWN = VULN_GROUPS.flatMap((g) => g.vulns);
 
 function verdictOf(f: Located): { verdict: 'TP' | 'FP' | null; reason: string } {
+  const exact = lineTriageOf(f);
+  if (exact) return { verdict: exact.verdict, reason: exact.reason };
   if (ALL_KNOWN.some((k) => hits(k, f))) return { verdict: 'TP', reason: '알려진 취약점' };
-  const triage = TRIAGE.find(
-    (t) =>
-      t.project === f.project &&
-      t.rule === f.ruleCode &&
-      (typeof t.path === 'string' ? t.path === f.path : t.path.test(f.path)),
-  );
+  const triage = TRIAGE.find((t) => t.line === undefined && triageMatches(t, f));
   return triage ? { verdict: triage.verdict, reason: triage.reason } : { verdict: null, reason: '' };
 }
 
