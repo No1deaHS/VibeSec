@@ -19,6 +19,8 @@ import { auth, createTestDb, resetDb, signup, testConfig } from './helpers.js';
 const idleQueue: ScanQueue = {
   enqueue: async () => undefined,
   enqueueSuggestion: async () => undefined,
+  enqueueGithubEvent: async () => undefined,
+  enqueueGithubComment: async () => undefined,
   close: async () => undefined,
 };
 

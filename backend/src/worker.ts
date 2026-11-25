@@ -2,6 +2,8 @@ import pino from 'pino';
 import { loadConfig, loadDotEnv } from './config.js';
 import { migrate } from './db/migrate.js';
 import { createPool } from './db/pool.js';
+import { GitHubClient } from './github/client.js';
+import { enqueueCommentIfGithub, type GithubWorkerDeps } from './github/pr-scan.js';
 import { AiVerifier } from './pipeline/ai-verifier.js';
 import { ClaudeModelClient } from './pipeline/claude-client.js';
 import { DependencyChecker, NpmRegistryClient, OsvClient } from './pipeline/dependencies.js';
@@ -25,17 +27,46 @@ const dependencyChecker = config.dependencyCheck
   ? new DependencyChecker(new OsvClient(), new NpmRegistryClient(), logger)
   : null;
 
+// 큐: 정리 작업의 재등록과 PR 스캔(스캔·코멘트 작업 등록)에 쓴다.
+const queue = createScanQueue(config.redisUrl, config.queueName);
+
+// GitHub App: PR 의 바뀐 파일을 내려받아 스캔하고 결과를 PR 코멘트로 남긴다.
+const github: GithubWorkerDeps | null = config.github
+  ? {
+      db,
+      client: new GitHubClient({
+        apiUrl: config.github.apiUrl,
+        appId: config.github.appId,
+        privateKey: config.github.privateKey,
+      }),
+      queue,
+      publicUrl: config.publicUrl,
+      slug: config.github.slug,
+      uploadMaxFiles: config.uploadMaxFiles,
+      uploadMaxBytes: config.uploadMaxBytes,
+      scansPerHour: config.github.scansPerHour,
+      aiAvailable: Boolean(verifier),
+      logger,
+    }
+  : null;
+
 const worker = createScanWorker({
   redisUrl: config.redisUrl,
   queueName: config.queueName,
   concurrency: config.workerConcurrency,
-  deps: { db, verifier, maxAiCalls: config.aiMaxCallsPerScan, dependencyChecker },
+  deps: {
+    db,
+    verifier,
+    maxAiCalls: config.aiMaxCallsPerScan,
+    dependencyChecker,
+    onScanFinished: github ? (scanId) => enqueueCommentIfGithub(db, queue, scanId) : undefined,
+  },
+  github,
   logger,
 });
 worker.worker.on('error', (error) => logger.error({ err: error }, '워커 오류'));
 
 // 큐 재등록·원문 보관 기간 정리
-const queue = createScanQueue(config.redisUrl, config.queueName);
 const maintenance = setInterval(() => {
   runMaintenance(db, queue, config.sourceRetentionDays)
     .then((result) => {
@@ -50,6 +81,7 @@ logger.info(
     concurrency: config.workerConcurrency,
     ai: Boolean(verifier),
     dependencyCheck: Boolean(dependencyChecker),
+    github: Boolean(github),
   },
   '스캔 워커 시작',
 );

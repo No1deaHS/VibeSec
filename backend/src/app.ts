@@ -5,6 +5,7 @@ import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import type { Config } from './config.js';
 import type { Db } from './db/pool.js';
+import { GitHubClient } from './github/client.js';
 import { AppError, codeForStatus } from './lib/errors.js';
 import { JwtService } from './lib/jwt.js';
 import { RefreshTokenService } from './lib/refresh-tokens.js';
@@ -12,6 +13,7 @@ import type { ScanQueue } from './pipeline/queue.js';
 import { ScanEventHub } from './pipeline/scan-events.js';
 import { registerAuth } from './plugins/auth.js';
 import { authRoutes } from './routes/auth.js';
+import { githubRoutes, githubWebhookRoutes } from './routes/github.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { projectRoutes } from './routes/projects.js';
 import { reportRoutes } from './routes/reports.js';
@@ -88,6 +90,7 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
         { name: '스캔', description: '코드 업로드와 비동기 스캔' },
         { name: '취약점', description: '탐지 결과 조회와 피드백' },
         { name: '프로젝트', description: '같은 코드베이스의 스캔을 묶은 점수·취약점 추이' },
+        { name: 'GitHub', description: 'GitHub App 연동: PR 의 바뀐 파일 스캔과 결과 코멘트' },
         { name: '가이드', description: '탐지 규칙과 개선 가이드' },
         { name: '지표', description: '탐지 정확도·채택률' },
       ],
@@ -133,6 +136,20 @@ export async function buildApp({ config, db, queue, logger = false }: AppDeps): 
       await api.register(reportRoutes, { db });
       await api.register(ruleRoutes);
       await api.register(metricsRoutes, { db });
+      await api.register(githubWebhookRoutes, { db, queue, github: config.github });
+      await api.register(githubRoutes, {
+        db,
+        queue,
+        github: config.github,
+        client: config.github
+          ? new GitHubClient({
+              apiUrl: config.github.apiUrl,
+              appId: config.github.appId,
+              privateKey: config.github.privateKey,
+            })
+          : null,
+        linkRateLimitMax: config.authRateLimitMax,
+      });
     },
     { prefix: '/api/v1' },
   );

@@ -23,6 +23,8 @@ export interface ProcessDeps {
   aiConcurrency?: number;
   /** 의존성 점검(OSV·npm). 없으면 건너뛴다 */
   dependencyChecker?: DependencyChecker | null;
+  /** 스캔이 끝났을 때(완료·최종 실패) 부른다 — PR 스캔이면 코멘트 작업을 큐에 넣는다 */
+  onScanFinished?: (scanId: number) => Promise<void>;
 }
 
 interface FileRow {
@@ -113,7 +115,8 @@ async function cachedVerdicts(
   );
 }
 
-async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+/** 동시에 limit 개까지만 실행한다 (AI 호출·GitHub 파일 내려받기) */
+export async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (next < items.length) {

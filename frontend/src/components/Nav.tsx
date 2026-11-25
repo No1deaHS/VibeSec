@@ -9,6 +9,7 @@ const LINKS = [
   { href: "/projects", label: "프로젝트" },
   { href: "/scans/new", label: "새 스캔" },
   { href: "/rules", label: "보안 가이드" },
+  { href: "/settings", label: "설정" },
 ];
 
 export function Nav() {

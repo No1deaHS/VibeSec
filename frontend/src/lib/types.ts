@@ -45,6 +45,32 @@ export interface Scan {
   dependencyCheck: boolean;
 }
 
+/** VibeSec 계정에 연결한 GitHub App 설치 */
+export interface GithubInstallation {
+  installationId: number;
+  account: { login: string; type: string };
+  /** 이 설치의 PR 스캔에 AI 검증 사용 */
+  aiAnalysis: boolean;
+  /** 이 설치의 PR 스캔에 의존성 점검 사용 */
+  dependencyCheck: boolean;
+  suspended: boolean;
+  linkedAt: string;
+  /** GitHub 에서 저장소 선택을 바꾸거나 App 을 제거하는 화면 */
+  manageUrl: string;
+  repositories?: {
+    total: number;
+    items: { fullName: string; private: boolean; url: string }[];
+  } | null;
+  repositoryError?: string | null;
+}
+
+export interface GithubStatus {
+  /** 서버에 GitHub App 이 설정되어 있는지 */
+  enabled: boolean;
+  appUrl: string | null;
+  installations: GithubInstallation[];
+}
+
 export interface ProjectSummary {
   id: number;
   name: string;

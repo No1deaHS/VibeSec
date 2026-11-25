@@ -1041,7 +1041,7 @@ describe('공통 규격', () => {
     }
   });
 
-  it('OpenAPI 문서에 MVP API 15개와 2차 범위 API 가 등재된다', async () => {
+  it('OpenAPI 문서에 MVP API 15개와 2차 범위·GitHub 연동 API 가 등재된다', async () => {
     const spec = (await app.inject({ method: 'GET', url: '/docs/json' })).json();
     const operations = Object.entries(spec.paths as Record<string, object>).flatMap(([path, methods]) =>
       Object.keys(methods).map((method) => `${method.toUpperCase()} ${path}`),
@@ -1056,8 +1056,16 @@ describe('공통 규격', () => {
       'GET /api/v1/projects/{projectId}',
       'GET /api/v1/scans/{scanId}/report',
     ];
-    expect(operations).toEqual(expect.arrayContaining(secondPhase));
-    expect(operations).toHaveLength(15 + secondPhase.length);
+    const github = [
+      'POST /api/v1/webhooks/github',
+      'GET /api/v1/github/installations',
+      'POST /api/v1/github/installations',
+      'POST /api/v1/github/link-state',
+      'PATCH /api/v1/github/installations/{installationId}',
+      'DELETE /api/v1/github/installations/{installationId}',
+    ];
+    expect(operations).toEqual(expect.arrayContaining([...secondPhase, ...github]));
+    expect(operations).toHaveLength(15 + secondPhase.length + github.length);
   });
 });
 

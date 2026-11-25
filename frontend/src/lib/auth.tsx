@@ -148,8 +148,11 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const pathname = usePathname();
 
   useEffect(() => {
+    // 쿼리도 함께 넘겨 로그인 뒤 그대로 돌아오게 한다 (GitHub Setup URL 의 installation_id·state 등)
     if (ready && !token)
-      router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+      router.replace(
+        `/login?next=${encodeURIComponent(pathname + window.location.search)}`,
+      );
   }, [ready, token, router, pathname]);
 
   if (!ready || !token) {

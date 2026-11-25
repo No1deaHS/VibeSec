@@ -4,8 +4,8 @@ import { AppError, notFound, validationError } from '../lib/errors.js';
 import { errorResponses, idParam, ok, paged, pageMetaSchema, pagingQuerySchema, toIso, toPaging } from '../lib/http.js';
 import type { ScanQueue } from '../pipeline/queue.js';
 import type { ScanEventHub } from '../pipeline/scan-events.js';
+import { insertScan, normalizeUploadPath, toScanFile } from '../pipeline/scan-input.js';
 import { bearerAuth } from '../plugins/auth.js';
-import { classifyFile, MAX_FILE_BYTES } from '../scanner/languages.js';
 import { ruleCodesForOwasp } from '../scanner/rules.js';
 import { toVulnerabilityItem, type VulnerabilityRow, vulnerabilityItemSchema } from './vulnerability-view.js';
 
@@ -95,18 +95,7 @@ const toScan = (row: ScanRow) => ({
   dependencyCheck: row.dependency_check,
 });
 
-/** 업로드 경로 정규화: 상대 경로만 허용하고 ..·드라이브 문자·제어 문자는 거부한다. */
-export function normalizeUploadPath(raw: string): string | null {
-  const path = raw
-    .replace(/\\/g, '/')
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/^\/+/, '');
-  if (!path || path.length > 500) return null;
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: 제어 문자 거부가 목적
-  if (/[\u0000-\u001f\u007f]/.test(path) || /^[a-zA-Z]:/.test(path)) return null;
-  if (path.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
-  return path;
-}
+export { normalizeUploadPath } from '../pipeline/scan-input.js';
 
 const escapeLike = (value: string) => value.replace(/[\\%_]/g, (c) => `\\${c}`);
 
@@ -206,15 +195,7 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
         if (!path) throw validationError(`허용되지 않는 파일 경로입니다: ${file.path.slice(0, 100)}`);
         if (seen.has(path)) throw validationError(`중복된 파일 경로입니다: ${path}`);
         seen.add(path);
-        const { language, skipReason } = classifyFile(path);
-        if (!language) return { path, language: 'unknown', content: null, status: 'SKIPPED', skipReason };
-        if (Buffer.byteLength(file.content, 'utf8') > MAX_FILE_BYTES) {
-          return { path, language, content: null, status: 'SKIPPED', skipReason: '파일이 너무 큽니다 (최대 512KB)' };
-        }
-        if (file.content.includes('\u0000')) {
-          return { path, language, content: null, status: 'SKIPPED', skipReason: '바이너리 파일' };
-        }
-        return { path, language, content: file.content, status: 'PENDING', skipReason: null };
+        return toScanFile(path, file.content);
       });
       if (!files.some((f) => f.status === 'PENDING')) {
         throw validationError(
@@ -237,42 +218,14 @@ export const scanRoutes: FastifyPluginAsync<ScanRouteOptions> = async (app, opts
           );
         }
         // 프로젝트: 같은 이름(대소문자 무시)이 있으면 그 프로젝트, 없으면 새로 만든다.
-        const projectName = request.body.projectName?.trim();
-        const project = projectName
-          ? await client.query<{ id: number }>(
-              `INSERT INTO projects (user_id, name) VALUES ($1, $2)
-               ON CONFLICT (user_id, (lower(name))) DO UPDATE SET name = projects.name
-               RETURNING id`,
-              [request.userId, projectName],
-            )
-          : null;
-        const { rows } = await client.query<{ id: number }>(
-          `INSERT INTO scans (user_id, name, file_count, project_id, ai_enabled, dependency_check)
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-          [
-            request.userId,
-            request.body.name.trim(),
-            files.length,
-            project?.rows[0]?.id ?? null,
-            request.body.aiAnalysis ?? true,
-            request.body.dependencyCheck ?? true,
-          ],
-        );
-        const id = rows[0]?.id;
-        if (!id) throw new Error('스캔 생성 실패');
-        await client.query(
-          `INSERT INTO scan_files (scan_id, path, language, content, status, skip_reason)
-           SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])`,
-          [
-            id,
-            files.map((f) => f.path),
-            files.map((f) => f.language),
-            files.map((f) => f.content),
-            files.map((f) => f.status),
-            files.map((f) => f.skipReason),
-          ],
-        );
-        return id;
+        return insertScan(client, {
+          userId: request.userId,
+          name: request.body.name.trim(),
+          projectName: request.body.projectName?.trim() || null,
+          aiEnabled: request.body.aiAnalysis ?? true,
+          dependencyCheck: request.body.dependencyCheck ?? true,
+          files,
+        });
       });
 
       try {
