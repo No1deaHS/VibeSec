@@ -362,6 +362,11 @@ export interface Triage {
   project: string;
   rule: RuleCode;
   path: string | RegExp;
+  /**
+   * 그 줄의 탐지에만 적용한다. 정답 줄 근처라 창(±LINE_WINDOW)에 걸려 같은 취약점으로 셀 뻔한 다른 탐지를 가를 때만 쓰며,
+   * 정답 목록보다 먼저 본다 (고정 커밋이라 줄이 바뀌지 않는다).
+   */
+  line?: number;
   verdict: 'TP' | 'FP';
   reason: string;
 }
@@ -384,12 +389,15 @@ export const TRIAGE: Triage[] = [
       reason: 'Juice Shop 이 오답으로 둔 수정안 (여전히 취약)',
     }),
   ),
+  // 2026-11-25 정정 (TP → FP): AI 판정 단계 측정에서 REJECTED 된 TP 를 코드와 다시 대조해 보니 기록이 틀렸다.
+  // readFixes(key) 는 codefixes 폴더의 실제 파일명 중 `${key}_` 로 시작하는 것만, retrieveCodeSnippet(key) 는
+  // 등록된 챌린지 Map 의 키만 돌려주고 없으면 404 로 끝낸다. 파일명·키에는 '/' 가 없어 '../' 가 든 key 는 싱크에 닿지 못한다.
   {
     project: 'juice-shop',
     rule: 'VS-PATH',
     path: /^routes\/vulnCode(Fixes|Snippet)\.ts$/,
-    verdict: 'TP',
-    reason: 'req.body.key 로 파일 경로를 만들어 ../ 로 다른 .info.yml 을 읽을 수 있음',
+    verdict: 'FP',
+    reason: '등록된 키만 통과시킨 뒤 경로에 사용 (readFixes·retrieveCodeSnippet 이 허용 목록 역할)',
   },
   { project: 'juice-shop', rule: 'VS-CORS', path: 'server.ts', verdict: 'TP', reason: 'cors() 로 모든 출처 허용' },
   {
@@ -526,9 +534,18 @@ export const TRIAGE: Triage[] = [
   {
     project: 'juice-shop',
     rule: 'VS-SECRET',
-    path: /^(infrastructure\/terraform\/networking\.tf|lib\/insecurity\.ts|data\/static\/codefixes\/iacLeakedKeyChallenge_\d+\.tf)$/,
+    path: /^(infrastructure\/terraform\/networking\.tf|lib\/insecurity\.ts)$/,
     verdict: 'TP',
     reason: 'RSA 개인 키·HMAC 키 하드코딩',
+  },
+  // 2026-11-25 정정 (TP → FP): 위 기록이 codefixes 의 수정안 .tf 까지 정규식으로 묶고 있었는데,
+  // 이 파일의 탐지(170행)는 리터럴이 아니라 변수 참조다. 변수 참조를 시크릿으로 보는 정적 오탐 자체는 README 향후 과제.
+  {
+    project: 'juice-shop',
+    rule: 'VS-SECRET',
+    path: 'data/static/codefixes/iacLeakedKeyChallenge_1.tf',
+    verdict: 'FP',
+    reason: 'private_key = var.tls_private_key (변수 참조, 값 하드코딩 아님)',
   },
   {
     project: 'juice-shop',
@@ -538,6 +555,24 @@ export const TRIAGE: Triage[] = [
     reason: "cookieParser('kekse') 쿠키 서명 키 고정",
   },
   // DVNA
+  // 2026-11-25 정정 (TP → FP): 아래 두 줄은 바로 다음 줄의 정답(DV-XSS-DOM 41행·DV-XSS-STORED 50행) 창(±3)에 걸려 TP 로 셌지만,
+  // 출력하는 값이 DB 가 자동 증가로 매기는 정수 id 라 스크립트를 넣을 수 없다. 이름·상품 정보를 출력하는 다음 줄들이 실제 취약점이다.
+  {
+    project: 'dvna',
+    rule: 'VS-XSS',
+    path: 'views/app/adminusers.ejs',
+    line: 40,
+    verdict: 'FP',
+    reason: 'innerHTML 에 정수 id 만 출력 (41행 사용자 이름 출력이 실제 취약점)',
+  },
+  {
+    project: 'dvna',
+    rule: 'VS-XSS',
+    path: 'views/app/products.ejs',
+    line: 49,
+    verdict: 'FP',
+    reason: '<%- %> 로 정수 id 만 출력 (50행 상품 이름 출력이 실제 취약점)',
+  },
   {
     project: 'dvna',
     rule: 'VS-CRYPTO',
