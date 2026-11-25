@@ -101,6 +101,8 @@ export const vulnerabilityRoutes: FastifyPluginAsync<VulnerabilityRouteOptions> 
       schema: {
         tags: ['취약점'],
         summary: '취약점 상세 (규칙·위치·AI 판정·추천 코드)',
+        description:
+          '규칙(OWASP·CWE)·위치·코드 조각(시크릿 마스킹)·AI 판정과 설명·지금 보여 주는 추천 코드와 검증 상태·피드백(오탐 신고·채택)을 돌려준다. 다른 사용자의 취약점은 404.',
         security: bearerAuth,
         params: idParam('vulnId'),
         response: {
@@ -188,6 +190,8 @@ export const vulnerabilityRoutes: FastifyPluginAsync<VulnerabilityRouteOptions> 
       schema: {
         tags: ['취약점'],
         summary: '추천 코드 버전 목록 (최신순, 재생성 진행 상태 폴링 대상)',
+        description:
+          '스캔 때 만든 1번부터 다시 만든 버전까지 최신순으로 돌려준다. current 는 지금 보여 주는 버전, adopted 는 채택 여부를 기록한 버전이다. 재생성을 요청했으면 새 버전의 status 가 PENDING 에서 바뀔 때까지 폴링한다.',
         security: bearerAuth,
         params: idParam('vulnId'),
         response: {

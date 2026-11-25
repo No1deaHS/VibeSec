@@ -419,6 +419,8 @@ export const githubRoutes: FastifyPluginAsync<GithubRouteOptions> = async (app, 
       schema: {
         tags: ['GitHub'],
         summary: '설치별 PR 스캔 설정 (AI 검증·의존성 점검)',
+        description:
+          '이 설치에서 받는 PR 스캔의 AI 검증(aiAnalysis)·의존성 점검(dependencyCheck)을 켜고 끈다. 다음 PR 스캔부터 적용된다. 내 계정에 연결된 설치가 아니면 404.',
         security: bearerAuth,
         params: idParam('installationId'),
         body: {
