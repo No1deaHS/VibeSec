@@ -207,7 +207,7 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 ### 외부 검증 (공개 취약 프로젝트)
 
-`npm run validate:external` — OWASP Juice Shop·NodeGoat·DVNA 를 고정 커밋으로 내려받아(`.cache/external`, 코드는 실행하지 않음) 서비스 업로드와 같은 기준(512KB 이하 파일)으로 정적 분석 단계만 측정합니다.
+`npm run validate:external` — OWASP Juice Shop·NodeGoat·DVNA 를 고정 커밋으로 내려받아(`.cache/external`, 코드는 실행하지 않음) 서비스 업로드와 같은 기준(512KB 이하 파일)으로 정적 분석 단계를 측정합니다 (`--ai` 를 붙이면 AI 판정 후 수치도 함께, 아래 참고).
 
 - **Recall 정답**: 각 프로젝트가 스스로 밝힌 취약점 (Juice Shop 의 `vuln-code-snippet` 표시·챌린지 목록, NodeGoat 튜토리얼, DVNA `docs/solution`). 측정 시점별로 묶어 따로 셉니다: 처음 정답 17건 → VS-NOSQL 추가분 4건 → DVNA 추가분 10건 → VS-XXE 추가분 1건. 출처는 `scripts/external/labels.ts` 에 함께 기록
 - **Precision**: 모든 탐지를 TP/FP 로 판정한 기록 기준. 새 탐지는 "판정 대기"로 표시되어 확인 후 기록에 추가
@@ -227,6 +227,15 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 4차 개선: VS-XXE 규칙 추가(libxmljs `noent`·`dtdload`), Handlebars `{{{ }}}`·Pug `!{}`/`!=`·Nunjucks·swig `| safe` 원문 출력, 숫자·고정 상수로만 만든 eval 식 제외(캡차 계산식), 측정에도 서비스와 같은 512KB 기준 적용(번들된 three.js 제외).
 남은 오탐 9건은 문맥 판단이 필요한 유형(서버가 만든 SVG, 챌린지 판정용 jwt.decode, 체크섬용 MD5, 빌드 스크립트, 테스트 코드 등)이며, 정적 단계 수치라 실제 스캔에서는 AI 검증이 한 번 더 거릅니다.
 
+#### AI 판정까지 포함한 측정 (`--ai`)
+
+`npm run validate:external -- --ai` — 위 정적 탐지를 서비스 워커와 같은 방식(시크릿을 가린 취약 구간·주변 문맥, 입력이 같은 탐지는 한 번만, 추천 코드 재검사, 심각도·신뢰도 순 상한, 동시 3개)으로 실제 AI 검증기(`src/pipeline/ai-verifier.ts`)에 보내고, 같은 정답 기준(`scripts/external/labels.ts`)으로 AI 가 REJECTED 로 판정한 탐지를 뺀 Precision·Recall 을 정적 단계 수치와 나란히 출력합니다. 판정 실패(UNVERIFIED)·상한 밖 탐지는 서비스에서처럼 탐지로 남깁니다. 정적 오탐 9건이 걸러졌는지, AI 가 걸러 낸 실제 취약점(TP)이 있는지도 건별로 보여 줍니다.
+
+- `ANTHROPIC_API_KEY` 필요 (환경 변수 또는 루트 `.env`, 모델은 `AI_MODEL`). 없으면 예상 호출 수·토큰·비용만 안내하고 종료 코드 1
+- `--max-ai-calls <n>`: 검증 묶음 호출 상한 (기본 150, 묶음당 재요청 포함 최대 2회 요청) · `--dry-run`: 부르지 않고 계획·예상 비용만 · `--ai-fresh`: 저장된 판정 무시
+- 받은 판정은 `.cache/external/ai-verdicts.json` 에 모델별로 저장해, 다시 실행하면 같은 입력은 부르지 않습니다 (실제 사용 토큰·비용도 출력)
+- 현재 탐지 112건 → 검증 묶음 109개. 어림 비용: Sonnet 5.5 약 $2~5, Opus 5.5 약 $4~11 (정확한 값은 실행 후 출력되는 실제 사용량)
+
 ---
 
 ## 테스트
@@ -236,6 +245,7 @@ cd backend
 npm test            # 단위 + 통합 (실제 PostgreSQL 테스트 DB·Redis·BullMQ 워커, AI 만 가짜)
 npm run benchmark   # 탐지 정확도 표
 npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처음 실행 시 내려받기)
+npm run validate:external -- --ai --dry-run   # AI 판정 단계의 예상 호출 수·비용만 (API 호출 없음)
 npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
 npm run lint && npm run typecheck
 ```
