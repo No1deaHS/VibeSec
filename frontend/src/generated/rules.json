@@ -129,7 +129,7 @@
     "severity": "MEDIUM",
     "languages": ["javascript", "typescript", "html"],
     "description": "검증하지 않은 URL 로 리다이렉트하면 피싱 사이트로 사용자를 보내는 데 악용됩니다.",
-    "guideMd": "## 위험 시나리오\n`/login?next=https://evil.example` 링크로 로그인 직후 피싱 페이지로 보냅니다.\n\n## 취약한 코드\n```js\nres.redirect(req.query.next);\n```\n\n## 안전한 코드\n```js\nconst next = String(req.query.next ?? '/');\nres.redirect(next.startsWith('/') && !next.startsWith('//') ? next : '/');\n```\n\n## 체크리스트\n- 같은 사이트 상대 경로만 허용하거나 목적지 허용 목록을 쓴다.\n- `//evil.com`, `/\\evil.com` 처럼 프로토콜 상대 URL 도 막는다."
+    "guideMd": "## 위험 시나리오\n`/login?next=https://evil.example` 링크로 로그인 직후 피싱 페이지로 보냅니다.\n\n## 취약한 코드\n```js\nres.redirect(req.query.next);\n```\n\n## 안전한 코드\n```js\n// URL 파서로 해석해 이 사이트 안의 경로만 허용한다\nconst APP_ORIGIN = 'https://app.example.com';\nconst target = new URL(String(req.query.next ?? '/'), APP_ORIGIN);\nres.redirect(target.origin === APP_ORIGIN ? target.pathname + target.search : '/');\n```\n\n## 체크리스트\n- 같은 사이트 경로만 허용하거나 목적지 허용 목록을 쓴다.\n- `next.startsWith('/')` 같은 문자열 검사 대신 URL 파서로 해석한 출처(origin)를 비교한다. `//evil.com`, `/\\evil.com`, `/<탭>/evil.com` 은 `/` 로 시작해도 브라우저가 다른 사이트로 이동한다."
   },
   {
     "code": "VS-EVAL",

@@ -6,6 +6,7 @@ import { normalizeUploadPath } from '../src/routes/scans.js';
 import { analyzeSource } from '../src/scanner/analyzer.js';
 import { collectRlsTables, exposedSecretEnv } from '../src/scanner/baas.js';
 import { classifyFile } from '../src/scanner/languages.js';
+import { RULES } from '../src/scanner/rules.js';
 import { isLikelySecretValue, maskSecrets } from '../src/scanner/secrets.js';
 import { extractContext } from '../src/scanner/snippet.js';
 
@@ -423,6 +424,124 @@ describe('허용 목록 검증 공통 기준 (VS-PATH·VS-REDIRECT·VS-SSRF)', (
     ).toEqual(['VS-REDIRECT']);
     expect(rules("app.get('/a', (req, res) => res.redirect(301, req.query.url));")).toEqual(['VS-REDIRECT']);
     expect(rules("router.get('/a', (ctx) => ctx.redirect(ctx.query.next, '/'));")).toEqual(['VS-REDIRECT']);
+  });
+});
+
+describe('검증 인식 후속 (new URL 기준 주소·멤버 식·모양 검사·Fetch·Next.js 리다이렉트)', () => {
+  const rules = (code: string, path = 'app/x/route.tsx') => [
+    ...new Set(analyzeSource(path, code, 'typescript').findings.map((f) => f.ruleCode)),
+  ];
+  const route = (...lines: string[]) => ['export async function POST(req: Request) {', ...lines, '}'].join('\n');
+  const nextServer = "import { NextResponse } from 'next/server';";
+  const login = (expr: string, prelude = '') =>
+    rules(
+      [
+        prelude,
+        "app.get('/l', (req, res) => {",
+        "  const next = String(req.query.next ?? '/');",
+        `  res.redirect(${expr});`,
+        '});',
+      ].join('\n'),
+    );
+
+  it('new URL(고정 경로, 기준): 기준이 요청 값이면 탐지하고, 요청 자신의 주소·현재 페이지·절대 경로면 같은 곳이다', () => {
+    const body = '  const body = await req.json();';
+    expect(
+      rules([nextServer, route(body, "  return NextResponse.redirect(new URL('/home', body.base));")].join('\n')),
+    ).toEqual(['VS-REDIRECT']);
+    expect(rules(route(body, "  return fetch(new URL('/api/health', body.apiBase));"))).toEqual(['VS-SSRF']);
+    expect(
+      rules([nextServer, route("  return NextResponse.redirect(new URL('/login', req.nextUrl));")].join('\n')),
+    ).toEqual([]);
+    expect(rules(route(body, "  return fetch(new URL('https://api.example.com/v1', body.region));"))).toEqual([]);
+    expect(rules("link.href = new URL('/docs', location.origin).href;", 'public/app.js')).toEqual([]);
+    // 기준 주소를 허용 목록으로 검사했으면 안전
+    const checked = [
+      "const ALLOWED_HOSTS = new Set(['api.partner.com']);",
+      route(
+        body,
+        '  const base = new URL(body.apiBase);',
+        '  if (!ALLOWED_HOSTS.has(base.hostname)) return;',
+        "  return fetch(new URL('/api', base));",
+      ),
+    ];
+    expect(rules(checked.join('\n'))).toEqual([]);
+  });
+
+  it('변수에 담지 않은 요청 값(req.query.file·body.file)도 같은 멤버 식을 검사했으면 검증이다', () => {
+    const express = (checked: string) =>
+      rules(
+        [
+          "const FILES = ['a.pdf'];",
+          "app.get('/f', (req, res) => {",
+          `  if (!FILES.includes(${checked})) return res.sendStatus(404);`,
+          "  res.send(fs.readFileSync('/data/' + req.query.file));",
+          '});',
+        ].join('\n'),
+      );
+    expect(express('req.query.file')).toEqual([]);
+    expect(express('req.query.name')).toEqual(['VS-PATH']);
+    const handler = route(
+      '  const body = await req.json();',
+      '  if (!FILES.includes(body.file)) return new Response(null, { status: 404 });',
+      "  return new Response(fs.readFileSync('/data/' + body.file));",
+    );
+    expect(rules(`const FILES = ['a.pdf'];\n${handler}`)).toEqual([]);
+  });
+
+  it("리다이렉트: '/' 로 시작하는지 보는 모양 검사는 우회되고(/\\evil.com), URL 파서로 해석한 출처 비교는 인정한다", () => {
+    expect(login("next.startsWith('/') && !next.startsWith('//') ? next : '/'")).toEqual(['VS-REDIRECT']);
+    expect(login("/^\\/(?!\\/)/.test(next) ? next : '/'")).toEqual(['VS-REDIRECT']);
+    expect(login("next.startsWith('https://app.example.com/') ? next : '/'")).toEqual([]);
+    const origin = "const APP_ORIGIN = 'https://app.example.com';";
+    const parsed = "new URL(next, APP_ORIGIN).origin === APP_ORIGIN ? next : '/'";
+    expect(login(parsed, origin)).toEqual([]);
+    const own = route(
+      "  const next = new URL(req.url).searchParams.get('next') ?? '/';",
+      '  const sameSite = new URL(next, req.url).origin === new URL(req.url).origin;',
+      "  return NextResponse.redirect(new URL(sameSite ? next : '/', req.url));",
+    );
+    expect(rules([nextServer, own].join('\n'))).toEqual([]);
+    // 링크 주소(javascript: 차단)에는 '/' 로 시작하는지 보는 검사로 충분하다
+    const link =
+      "const u = new URLSearchParams(location.search).get('u') ?? '';\nlink.href = u.startsWith('/') ? u : '#';";
+    expect(rules(link, 'public/app.js')).toEqual([]);
+  });
+
+  it('Response.redirect(url)·next/navigation 의 redirect()·permanentRedirect() 도 리다이렉트 지점이다', () => {
+    expect(
+      rules(route('  const { returnUrl } = await req.json();', '  return Response.redirect(returnUrl, 302);')),
+    ).toEqual(['VS-REDIRECT']);
+    expect(rules(route("  return Response.redirect(new URL('/login', req.url), 302);"))).toEqual([]);
+    const page = (body: string) =>
+      rules(
+        [
+          "'use client';",
+          "import { permanentRedirect, redirect, useSearchParams } from 'next/navigation';",
+          'export default function Page() {',
+          "  const next = useSearchParams().get('next') ?? '/';",
+          `  ${body}`,
+          '}',
+        ].join('\n'),
+        'app/done/page.tsx',
+      );
+    expect(page('redirect(next);')).toEqual(['VS-REDIRECT']);
+    expect(page('permanentRedirect(next);')).toEqual(['VS-REDIRECT']);
+    expect(page("redirect('/dashboard');")).toEqual([]);
+  });
+});
+
+describe('보안 가이드', () => {
+  it('모든 규칙 가이드의 안전한 코드는 그 규칙으로 탐지하지 않는다', () => {
+    for (const rule of RULES) {
+      const block = /## 안전한 코드\s*```(\w+)\n([\s\S]*?)```/.exec(rule.guideMd);
+      expect(block, rule.code).not.toBeNull();
+      const [, lang = 'js', code = ''] = block ?? [];
+      const [path, language] =
+        lang === 'sql' || lang === 'json' ? [`guide.${lang}`, 'text' as const] : ['guide.ts', 'typescript' as const];
+      const found = analyzeSource(path, code, language).findings.filter((f) => f.ruleCode === rule.code);
+      expect(found, rule.code).toEqual([]);
+    }
   });
 });
 
