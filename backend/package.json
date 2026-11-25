@@ -18,7 +18,8 @@
     "test": "vitest run",
     "benchmark": "tsx scripts/benchmark.ts",
     "export:rules": "tsx scripts/export-rules.ts",
-    "validate:external": "tsx scripts/external-validation.ts"
+    "validate:external": "tsx scripts/external-validation.ts",
+    "self-scan": "tsx scripts/self-scan.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",
