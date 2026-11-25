@@ -219,13 +219,14 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 | 2차 개선 | 17/17, NoSQL 포함 21/21 | 82.8% | 100% | 88.3% |
 | DVNA 추가 직후 (개선 전) | 26/31 = 83.9% (DVNA 5/10) | 84.1% | 100% | 88.9% |
 | 3차 개선 | 31/31 (DVNA 10/10) | 86.3% | 100% | 90.3% |
-| 4차 개선 (현재) | **32/32 = 100%** (XXE 포함) | **88.6%** | **100%** | **92.0%** |
+| 4차 개선 (현재, 정적 단계) | **32/32 = 100%** (XXE 포함) | **88.6%** | **100%** | **92.0%** |
+| 현재 + AI 판정 (Opus 5.5) | **32/32 = 100%** | **100%** (62/62) | **100%** (19/19) | **100%** (81/81) |
 
 1차 개선: 테스트·번역 파일의 이름 기반 시크릿 제외, 요청 객체 구조 분해(`({ query }: Request, res)`) 추적, Angular `bypassSecurityTrust*`, 알고리즘을 고정하지 않은 JWT 검증(express-jwt·jws·공개 키), 템플릿 `autoescape: false`.
 2차 개선: VS-NOSQL 규칙 추가(요청 본문·쿼리 값을 그대로 넣은 MongoDB 조건, `$where` 문자열 결합), vm 샌드박스 안의 eval 계열 함수·`notevil`·`safe-eval` 실행 탐지, if 문 검증 인식(`if (!file.includes('/'))`·정규화 경로의 `startsWith` 조기 반환·`typeof x === 'string'`), 배열 리터럴 허용 목록 조건식(`['jpg', 'png'].includes(ext) ? ext : 'jpg'`).
 3차 개선: `.ejs` 템플릿 분석(`<%- %>` 원문 출력, `<script>` 안 템플릿 태그 처리), 서명·암호 키 자리의 고정 문자열(`session({ secret: 'keyboard cat' })`·`cookieParser('…')`·`createHmac(…, '…')`), `mathjs.eval`(v6 이전 API, 구버전 수식 RCE).
 4차 개선: VS-XXE 규칙 추가(libxmljs `noent`·`dtdload`), Handlebars `{{{ }}}`·Pug `!{}`/`!=`·Nunjucks·swig `| safe` 원문 출력, 숫자·고정 상수로만 만든 eval 식 제외(캡차 계산식), 측정에도 서비스와 같은 512KB 기준 적용(번들된 three.js 제외).
-남은 오탐 9건은 문맥 판단이 필요한 유형(서버가 만든 SVG, 챌린지 판정용 jwt.decode, 체크섬용 MD5, 빌드 스크립트, 테스트 코드 등)이며, 정적 단계 수치라 실제 스캔에서는 AI 검증이 한 번 더 거릅니다.
+남은 오탐 9건은 문맥 판단이 필요한 유형(서버가 만든 SVG, 챌린지 판정용 jwt.decode, 체크섬용 MD5, 빌드 스크립트, 테스트 코드 등)이며, 정적 단계 수치라 실제 스캔에서는 AI 검증이 한 번 더 거릅니다. AI 판정에서는 9건 모두 걸러졌습니다 (아래).
 
 #### AI 판정까지 포함한 측정 (`--ai`)
 
@@ -233,8 +234,21 @@ Swagger(OpenAPI 3) 문서: `http://localhost:4000/docs`
 
 - `ANTHROPIC_API_KEY` 필요 (환경 변수 또는 루트 `.env`, 모델은 `AI_MODEL`). 없으면 예상 호출 수·토큰·비용만 안내하고 종료 코드 1
 - `--max-ai-calls <n>`: 검증 묶음 호출 상한 (기본 150, 묶음당 재요청 포함 최대 2회 요청) · `--dry-run`: 부르지 않고 계획·예상 비용만 · `--ai-fresh`: 저장된 판정 무시
-- 받은 판정은 `.cache/external/ai-verdicts.json` 에 모델별로 저장해, 다시 실행하면 같은 입력은 부르지 않습니다 (실제 사용 토큰·비용도 출력)
-- 현재 탐지 112건 → 검증 묶음 109개. 어림 비용: Sonnet 5.5 약 $2~5, Opus 5.5 약 $4~11 (정확한 값은 실행 후 출력되는 실제 사용량)
+- 받은 판정은 `.cache/external/ai-verdicts.json` 에 모델별로 저장해, 다시 실행하면 판정을 받지 못한 묶음(UNVERIFIED)만 다시 부릅니다 (실제 사용 토큰·비용도 출력)
+
+**측정 결과 (2026-11-25, claude-opus-5-5 · effort medium)**: 탐지 112건 → 검증 묶음 109개, CONFIRMED 81건 · REJECTED 31건 · UNVERIFIED 0건. 위 표의 마지막 행입니다.
+
+- **정적 오탐 9건은 모두 REJECTED** 로 걸러졌습니다 (서버가 만든 SVG, 챌린지 설명·힌트 문구, 챌린지 판정용 jwt.decode·verify, 체크섬용 MD5, 테스트 코드, 빌드 스크립트).
+- **알려진 취약점 32건은 모두 남아 Recall 은 떨어지지 않았습니다.** 다만 TP 로 기록한 탐지 103건 중 22건이 REJECTED 되어 TP 탐지는 81건(78.6%)이 남았습니다. 22건을 코드와 대조한 결과:
+
+| 분류 | 건수 | 내용 | 판단 |
+|---|---|---|---|
+| 정답 기록 오류 (AI 판정이 맞음) | 7 | Terraform `private_key = var.tls_private_key` (리터럴이 아닌 변수 참조) 1건 · Juice Shop `vulnCodeFixes`·`vulnCodeSnippet` 경로 4건 (`readFixes`·`Map.get` 이 등록된 키만 통과시켜 `../` 가 싱크에 닿지 못함) · DVNA 정수 id 출력 2건 (바로 아래 줄의 실제 취약점이 ±3줄 창에 걸려 TP 로 셈) | 정적 오탐을 TP 로 잘못 기록. `labels.ts` 정정 필요 |
+| 지금 코드로는 악용 불가 | 2 | 항상 참인 조건 뒤라 실행되지 않는 SQL 결합 (`unionSqlInjectionChallenge_3`) · 작성자 조건 때문에 자기 리뷰만 바뀌는 NoSQL 연산자 주입 (`forgedReviewChallenge_2_correct`) | 기준 차이. AI 설명에 근본 수정(바인드 파라미터·타입 검사) 권고는 남음 |
+| 데모·시드·테스트 자격 증명 | 13 | Juice Shop `users.yml` 시드 비밀번호 5건 · `login.ts` 챌린지 정답 비교값 5건 · NodeGoat `db-reset.js` 시드 2건 · 테스트용 ZAP API 키 1건 | 기준 차이. AI 가 "교육용 앱의 공개 데모 데이터"라는 프로젝트 맥락으로 판단해, 실제 서비스 코드의 같은 패턴도 걸러질지는 따로 확인 필요 |
+
+- **실제 비용**: 시험 실행 10묶음 + 나머지 101묶음 = 요청 139회 (재요청 약 25%), 입력 214,845 · 출력 95,005 토큰, **약 $2.76**, 약 6분 30초. 요청당 평균 입력 약 1,550 · 출력 약 680 토큰
+- **예상 비용** (`--dry-run`, 위 실측으로 보정, 109묶음 기준): Opus 5.5 약 $2.3~3.6 · Sonnet 5.5 약 $1.2~1.8 (Sonnet 은 thinking 양이 달라 실측과 차이가 날 수 있음)
 
 ---
 

@@ -223,8 +223,14 @@ const AI_PRICES: Record<string, { input: number; output: number }> = {
   'claude-sonnet-5-5': { input: 2, output: 10 },
   'claude-haiku-5-5': { input: 0.1, output: 0.5 },
 };
-/** 요청 하나의 출력 토큰 어림 범위: 판정·설명·추천 코드 + effort medium 의 thinking (요청당 상한 max_tokens 8,000) */
-const OUTPUT_TOKENS = { low: 1_500, high: 4_000, max: 8_000 };
+/**
+ * 호출량 어림값. 2026-11-25 claude-opus-5-5 실측(검증 묶음 111회 · 요청 139회, 입력 214,845 · 출력 95,005 토큰, 약 $2.76)으로 보정했다.
+ * - 재요청: 묶음의 약 25% (대부분 추천 코드 재검사 실패 후 다시 요청)
+ * - 출력: 요청당 평균 약 680 토큰 (판정·설명·추천 코드 + effort medium 의 thinking), 범위는 550~1,000 으로 둔다
+ * - 입력: 요청당 평균 약 1,550 토큰 (estimateInputTokens 에서 보정)
+ * 다른 모델은 thinking 양이 달라 출력 토큰이 다를 수 있다. 최악은 모든 묶음 재요청 + 요청당 출력 상한(max_tokens 8,000).
+ */
+const ESTIMATE = { retryRate: 0.25, output: { low: 550, high: 1_000 }, maxOutput: 8_000 };
 
 const VERDICT_LABEL: Record<StageVerdict, string> = {
   REJECTED: '✅ 걸러짐',
@@ -239,21 +245,24 @@ const oneLine = (text: string | null | undefined, max = 120) => (text ?? '').rep
 
 function printEstimate(inputs: number[], model: string): void {
   const calls = inputs.length;
-  const input = inputs.reduce((sum, n) => sum + n, 0);
-  console.log(`  예상 요청 ${calls}회 (응답 형식 오류·추천 코드 재검사 실패면 묶음당 1회 더, 최대 ${calls * 2}회)`);
+  const firstInput = inputs.reduce((sum, n) => sum + n, 0);
+  const requests = Math.round(calls * (1 + ESTIMATE.retryRate));
+  const input = firstInput * (1 + ESTIMATE.retryRate);
+  const [outLow, outHigh] = [requests * ESTIMATE.output.low, requests * ESTIMATE.output.high];
   console.log(
-    `  예상 토큰: 입력 약 ${num(input)} · 출력 약 ${num(calls * OUTPUT_TOKENS.low)}~${num(calls * OUTPUT_TOKENS.high)} (요청당 ${num(OUTPUT_TOKENS.low)}~${num(OUTPUT_TOKENS.high)} 어림)`,
+    `  예상 요청 약 ${requests}회 (묶음 ${calls}개 + 재요청 약 ${ESTIMATE.retryRate * 100}%, 최대 ${calls * 2}회)`,
   );
+  console.log(`  예상 토큰: 입력 약 ${num(input)} · 출력 약 ${num(outLow)}~${num(outHigh)}`);
   const price = AI_PRICES[model];
   if (!price) return;
   const cost = (inTokens: number, outTokens: number) =>
     `$${((inTokens * price.input + outTokens * price.output) / 1e6).toFixed(2)}`;
   console.log(
-    `  예상 비용: 약 ${cost(input, calls * OUTPUT_TOKENS.low)}~${cost(input * 1.2, calls * 1.2 * OUTPUT_TOKENS.high)} (재요청 20% 가정)` +
-      ` · 최악 ${cost(input * 2, calls * 2 * OUTPUT_TOKENS.max)} (모든 묶음 재요청 + 출력 상한)`,
+    `  예상 비용: 약 ${cost(input, outLow)}~${cost(input, outHigh)}` +
+      ` · 최악 ${cost(firstInput * 2, calls * 2 * ESTIMATE.maxOutput)} (모든 묶음 재요청 + 출력 상한)`,
   );
   console.log(
-    `  (${model} 100만 토큰당 입력 $${price.input} · 출력 $${price.output}. 입력 토큰은 글자 수로 어림해 ±30% 오차)`,
+    `  (${model} 100만 토큰당 입력 $${price.input} · 출력 $${price.output}. claude-opus-5-5 실측으로 보정한 어림값)`,
   );
 }
 
@@ -360,6 +369,10 @@ async function aiStage(): Promise<void> {
   const aiDetected = ALL_KNOWN.filter((k) => kept.some((r) => hits(k, r.f)));
   const recall = (found: number) => `${found}/${ALL_KNOWN.length} (${pct(found, ALL_KNOWN.length)})`;
   console.log(`  Recall      ${recall(detected.length).padStart(24)}  │  ${recall(aiDetected.length).padStart(24)}`);
+  // Recall 은 알려진 취약점 기준이라, TP 로 판정한 탐지 중 AI 가 남긴 비율도 함께 본다.
+  const staticTp = rows.filter((r) => r.verdict === 'TP').length;
+  const keptTp = kept.filter((r) => r.verdict === 'TP').length;
+  console.log(`  TP 탐지 유지 ${staticTp}건 → ${keptTp}건 (${pct(keptTp, staticTp)}) — 줄어든 TP 는 아래 목록`);
 
   const fps = judged.filter((r) => r.verdict === 'FP');
   const filtered = fps.filter((r) => r.ai.verdict === 'REJECTED').length;
