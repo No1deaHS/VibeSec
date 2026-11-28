@@ -40,11 +40,15 @@ interface ScanRow {
   project_name: string | null;
   ai_enabled: boolean;
   dependency_check: boolean;
+  pull_request: { number: number; repository: string; url: string } | null;
 }
 
+// 소유자 조건(user_id)이 붙은 조회에서만 쓰므로 PR 주소도 그 스캔의 주인에게만 나간다.
 const SCAN_COLUMNS = `id, name, status, stage, score, file_count, critical_count, high_count, medium_count, low_count,
   error_message, queued_at, started_at, finished_at, project_id, ai_enabled, dependency_check,
-  (SELECT p.name FROM projects p WHERE p.id = scans.project_id) AS project_name`;
+  (SELECT p.name FROM projects p WHERE p.id = scans.project_id) AS project_name,
+  (SELECT json_build_object('number', g.pr_number, 'repository', g.repo_full_name, 'url', g.pr_url)
+     FROM github_pull_scans g WHERE g.scan_id = scans.id) AS pull_request`;
 
 const scanSchema = {
   type: 'object',
@@ -75,6 +79,11 @@ const scanSchema = {
     },
     aiEnabled: { type: 'boolean', description: 'AI 검증 사용 여부 (false 면 코드가 외부 AI 로 전송되지 않음)' },
     dependencyCheck: { type: 'boolean', description: '의존성 점검(OSV·npm 레지스트리 조회) 사용 여부' },
+    pullRequest: {
+      type: ['object', 'null'],
+      description: 'GitHub PR 에서 온 스캔이면 PR 번호·저장소·주소 (결과 화면의 "PR 로 돌아가기"). 업로드 스캔은 null',
+      properties: { number: { type: 'integer' }, repository: { type: 'string' }, url: { type: 'string' } },
+    },
   },
 } as const;
 
@@ -93,6 +102,7 @@ const toScan = (row: ScanRow) => ({
   project: row.project_id ? { id: row.project_id, name: row.project_name ?? '' } : null,
   aiEnabled: row.ai_enabled,
   dependencyCheck: row.dependency_check,
+  pullRequest: row.pull_request,
 });
 
 export { normalizeUploadPath } from '../pipeline/scan-input.js';

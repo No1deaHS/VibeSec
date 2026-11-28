@@ -28,7 +28,7 @@
 | 탐지 정확도: 내부 벤치마크 | 80% 이상 | **276건** Precision·Recall **100%** | `npm run benchmark` (CI 게이트) |
 | 탐지 정확도: 외부 검증 (Juice Shop·NodeGoat·DVNA) | 80% 이상 | Recall **32/32 (100%)** · Precision 정적 단계 **85.7%** → AI 판정 후 **100%** | `npm run validate:external` |
 | 조회 API 응답 시간 | p95 500ms 이하 | p95 **15ms 이내** (스캔 200개·취약점 2만 건) | `npm run perf` |
-| 테스트 | — | **523개** (backend 464 + frontend 59), PR 마다 CI | `npm test` |
+| 테스트 | — | **530개** (backend 464 + frontend 66), PR 마다 CI | `npm test` |
 | 배포 | 배포 URL | AWS Lightsail 한 대, docker compose + Caddy(HTTPS) | [docs/DEPLOY.md](docs/DEPLOY.md) |
 
 ## 문서
@@ -70,7 +70,7 @@
 | 추천 코드 재검사 | 추천 코드를 원래 자리에 끼워 넣고 같은 규칙으로 다시 분석 — 파일이 깨지거나 같은 취약점이 남으면 이유를 알려 1회 재요청, 그래도 남으면 채택 불가(INVALID) |
 | 바이브 코딩 스택 규칙 | 브라우저 번들에 들어가는 서버 키(`NEXT_PUBLIC_`·`VITE_` 비밀 키, `dangerouslyAllowBrowser`), Supabase RLS 미설정·`using (true)`, Firebase `if true`·테스트 모드 규칙 |
 | 의존성 점검 | package.json 직접 의존성의 알려진 취약 버전(OSV.dev), npm 에 없는 패키지(AI 가 지어낸 이름)·갓 올라온 저인기 패키지(슬롭스쿼팅). package-lock.json 은 브라우저에서 설치 버전만 남겨 올림 |
-| GitHub PR 스캔·코멘트 | GitHub App 을 설치·연결한 저장소에서 PR 이 열리거나 커밋이 추가되면 Webhook(서명 검증·Delivery ID 중복 제거) → 워커가 설치 토큰으로 **바뀐 파일만** 내려받아 스캔 → 보안 점수·심각도별 개수·주요 취약점·결과 링크를 PR 코멘트로 작성, 다음 커밋부터는 같은 코멘트를 갱신. 결과는 연결한 사용자의 스캔·저장소 이름 프로젝트로 저장 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)) |
+| GitHub PR 스캔·코멘트 | GitHub App 을 설치·연결한 저장소에서 PR 이 열리거나 커밋이 추가되면 Webhook(서명 검증·Delivery ID 중복 제거) → 워커가 설치 토큰으로 **바뀐 파일만** 내려받아 스캔 → 보안 점수·심각도별 개수·주요 취약점·결과 링크를 PR 코멘트로 작성, 다음 커밋부터는 같은 코멘트를 갱신. 결과는 연결한 사용자의 스캔·저장소 이름 프로젝트로 저장하고, 결과 화면 맨 위에 PR 번호·저장소와 "PR 로 돌아가기"(같은 탭) 링크를 보여 줌 ([docs/GITHUB_APP.md](docs/GITHUB_APP.md)) |
 
 미구현: GitHub OAuth 로그인·push(브랜치) 스캔·줄 단위 리뷰 주석 (아래 향후 과제).
 
@@ -187,7 +187,7 @@ npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프�
 | PATCH | `/github/installations/{installationId}` | 설치별 PR 스캔의 `aiAnalysis`·`dependencyCheck` | JWT |
 | DELETE | `/github/installations/{installationId}` | 연결 해제 → **204** (지난 스캔 결과는 남음) | JWT |
 
-기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트)·`aiAnalysis`·`dependencyCheck`(외부 전송 선택, 기본 true), `GET /scans` 에 `projectId` 필터, 스캔 응답에 `aiEnabled`·`dependencyCheck`, `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전). AI 검증을 끈 스캔의 추천 재생성은 **409**.
+기존 API 확장: `POST /scans` 에 `projectName`(같은 이름이면 같은 프로젝트)·`aiAnalysis`·`dependencyCheck`(외부 전송 선택, 기본 true), `GET /scans` 에 `projectId` 필터, 스캔 응답에 `aiEnabled`·`dependencyCheck`·`pullRequest`(GitHub PR 스캔이면 `{ number, repository, url }`, 업로드 스캔은 null — 스캔 주인에게만), `PATCH /vulnerabilities/{vulnId}` 에 `suggestionVersion`(보여 줄 추천 버전). AI 검증을 끈 스캔의 추천 재생성은 **409**.
 
 **공통 규칙**
 - 경로는 복수 명사, 상태 변경은 `PATCH`, JSON 필드는 camelCase, 시간은 ISO-8601(UTC)
@@ -317,6 +317,7 @@ npm run lint && npm run typecheck
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
 - `test/github.test.ts`: 가짜 GitHub 서버(`test/fake-github.ts`, App JWT 를 공개 키로 검증·저장소로 좁힌 설치 토큰 확인) + 실제 워커로 Webhook 서명 401·Delivery 중복 200·실패 전달 재처리, 설치 연결(state 검증·위조 방지 409·다른 계정 409), PR 스캔(삭제·미지원·큰 파일 처리, 포크 PR)과 코멘트 작성·갱신·숨은 표식으로 찾기·이전 커밋 결과로 덮어쓰지 않기, 다른 사용자 404, 설치 삭제 정리, 시간당 한도
 - `frontend/src/lib/github-setup.test.ts`: GitHub Setup URL 쿼리(설치·승인 대기·저장소 변경·잘못된 값) 해석
+- `frontend/src/lib/pull-request.test.ts`: 결과 화면의 "PR 로 돌아가기" (PR 스캔만 표시, http(s) 가 아닌 주소는 링크로 만들지 않음)
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
 

@@ -15,6 +15,7 @@ import {
   VERDICT_LABEL,
 } from "@/lib/format";
 import { OWASP_OPTIONS } from "@/lib/owasp";
+import { pullRequestBacklink } from "@/lib/pull-request";
 import { streamSse } from "@/lib/sse";
 import {
   type PageMeta,
@@ -405,9 +406,19 @@ function ScanDetail({ scanId }: { scanId: string }) {
 
   if (error && !scan) return <ErrorBox message={error} />;
   if (!scan) return <Loading />;
+  const backlink = pullRequestBacklink(scan.pullRequest);
 
   return (
     <>
+      {backlink ? (
+        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-line bg-surface px-3 py-2 text-sm">
+          <span className="font-medium">{backlink.label}</span>
+          {/* PR 코멘트 링크로 같은 탭에서 넘어온 흐름이라 같은 탭으로 돌아간다 (뒤로 가기와 같은 동작) */}
+          <a href={backlink.href} className="text-accent hover:underline">
+            ← PR 로 돌아가기
+          </a>
+        </div>
+      ) : null}
       {scan.project ? (
         <Link
           href={`/projects/${scan.project.id}`}

@@ -43,6 +43,8 @@ export interface Scan {
   aiEnabled: boolean;
   /** 의존성 점검(OSV·npm 레지스트리 조회) 사용 여부 */
   dependencyCheck: boolean;
+  /** GitHub PR 에서 온 스캔의 PR 번호·저장소·주소 (업로드 스캔은 null) */
+  pullRequest?: { number: number; repository: string; url: string } | null;
 }
 
 /** VibeSec 계정에 연결한 GitHub App 설치 */

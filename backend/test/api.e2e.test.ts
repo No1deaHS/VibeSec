@@ -316,7 +316,14 @@ describe('코드 업로드 → 보안 스캔 → 결과 조회', () => {
     expect(res.headers.location).toBe(`/api/v1/scans/${scanId}`);
 
     const scan = await waitForScan(app, owner, scanId);
-    expect(scan).toMatchObject({ status: 'COMPLETED', stage: null, fileCount: 4, errorMessage: null });
+    // 업로드 스캔에는 GitHub PR 정보가 없다 (결과 화면에 "PR 로 돌아가기"를 표시하지 않음)
+    expect(scan).toMatchObject({
+      status: 'COMPLETED',
+      stage: null,
+      fileCount: 4,
+      errorMessage: null,
+      pullRequest: null,
+    });
     // AI 가 오탐으로 판정한 CRYPTO 는 제외: CRITICAL 2(SECRET, SQLI) + HIGH 2(XSS, EVAL)
     expect(scan.counts).toEqual({ critical: 2, high: 2, medium: 0, low: 0 });
     expect(scan.score).toBe(70);
