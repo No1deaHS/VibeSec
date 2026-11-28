@@ -428,6 +428,11 @@ describe('PR 스캔과 코멘트', () => {
     expect(scan.statusCode).toBe(200);
     expect(scan.json().data).toMatchObject({ status: 'COMPLETED', project: { name: 'kim/demo' } });
     expect(scan.json().data.counts.critical).toBeGreaterThanOrEqual(1);
+    // 결과 화면의 "PR 로 돌아가기": Webhook 으로 받아 저장한 PR 번호·저장소·주소 (상세·목록 모두)
+    const pullRequest = { number: 3, repository: 'kim/demo', url: 'https://github.test/kim/demo/pull/3' };
+    expect(scan.json().data.pullRequest).toEqual(pullRequest);
+    const list = await app.inject({ method: 'GET', url: '/api/v1/scans', headers: auth(owner) });
+    expect(list.json().data.find((s: { id: number }) => s.id === firstScanId)?.pullRequest).toEqual(pullRequest);
     // 삭제된 파일은 빼고, 지원하지 않는 형식·512KB 넘는 파일은 업로드와 같은 이유로 건너뛴다
     const files = await app.inject({ method: 'GET', url: `/api/v1/scans/${firstScanId}/files`, headers: auth(owner) });
     expect(
@@ -451,10 +456,21 @@ describe('PR 스캔과 코멘트', () => {
   it('결과 화면은 설치를 연결한 사용자만 볼 수 있다 (다른 사용자는 404)', async () => {
     const url = `/api/v1/scans/${firstScanId}`;
     expect((await app.inject({ method: 'GET', url, headers: auth(owner) })).statusCode).toBe(200);
-    expect((await app.inject({ method: 'GET', url, headers: auth(other) })).statusCode).toBe(404);
+    const othersScan = await app.inject({ method: 'GET', url, headers: auth(other) });
+    expect(othersScan.statusCode).toBe(404);
     const othersVulns = await app.inject({ method: 'GET', url: `${url}/vulnerabilities`, headers: auth(other) });
     expect(othersVulns.statusCode).toBe(404);
-    expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401);
+    const anonymous = await app.inject({ method: 'GET', url });
+    expect(anonymous.statusCode).toBe(401);
+    // PR 주소·저장소 이름은 다른 사용자의 응답(상세·목록·SSE)과 비로그인 응답 어디에도 나오지 않는다
+    const othersList = await app.inject({ method: 'GET', url: '/api/v1/scans', headers: auth(other) });
+    expect(othersList.json().meta.total).toBe(0);
+    const othersEvents = await app.inject({ method: 'GET', url: `${url}/events`, headers: auth(other) });
+    expect(othersEvents.statusCode).toBe(404);
+    for (const res of [othersScan, othersVulns, anonymous, othersList, othersEvents]) {
+      expect(res.body).not.toContain('github.test');
+      expect(res.body).not.toContain('kim/demo');
+    }
   });
 
   it('같은 PR 에 커밋을 추가하면 새 코멘트를 달지 않고 기존 코멘트를 갱신한다', async () => {
