@@ -41,7 +41,7 @@ function LoginForm() {
     <Card className="mx-auto mt-10 max-w-sm p-6">
       <h1 className="text-xl font-semibold">로그인</h1>
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
-        <Field label="이메일">
+        <Field label="이메일" hint="아이디는 가입할 때 쓴 이메일입니다">
           <input
             name="email"
             type="email"
@@ -65,6 +65,9 @@ function LoginForm() {
           {pending ? "로그인 중…" : "로그인"}
         </Button>
       </form>
+      <p className="mt-3 text-center text-xs text-muted">
+        비밀번호를 잊으셨나요? 관리자에게 문의해 주세요
+      </p>
       <p className="mt-4 text-center text-sm text-ink-2">
         계정이 없나요?{" "}
         <Link href="/signup" className="font-medium text-accent">
