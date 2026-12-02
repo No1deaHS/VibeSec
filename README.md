@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| 서비스 주소 | **https://52.62.183.20.sslip.io** |
-| API 문서 (Swagger) | https://52.62.183.20.sslip.io/docs |
+| 서비스 주소 | **https://vibesec.online** |
+| API 문서 (Swagger) | https://vibesec.online/docs |
 | 사용법 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) |
-| 체험 안내 (로그인 없이, 만족도 설문 포함) | https://52.62.183.20.sslip.io/tryout |
+| 체험 안내 (로그인 없이, 만족도 설문 포함) | https://vibesec.online/tryout |
 
 ## 핵심 기능
 
@@ -37,7 +37,7 @@
 | 문서 | 읽는 사람 | 내용 |
 |---|---|---|
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | 서비스 사용자 | 가입, 업로드(폴더·zip), 결과 읽는 법, 추천 채택·오탐 신고, 보고서, GitHub PR 연동, 외부 전송·데이터 처리 |
-| [Swagger `/docs`](https://52.62.183.20.sslip.io/docs) | API 사용자 | API 29개의 요청·응답 스키마와 한국어 설명 (로컬: `http://localhost:4000/docs`) |
+| [Swagger `/docs`](https://vibesec.online/docs) | API 사용자 | API 29개의 요청·응답 스키마와 한국어 설명 (로컬: `http://localhost:4000/docs`) |
 | 이 README 아래 | 개발자 | 기능 상세, 구조, 실행 방법, API 목록, 데이터 모델, 탐지 규칙, 테스트, 보안 설계, 향후 과제 |
 | [docs/ACCURACY.md](docs/ACCURACY.md) | 개발자·평가자 | 탐지 정확도: 내부 벤치마크, 외부 검증 시점별 기록, 정답 정정, AI 판정 포함 측정과 비용 |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | 개발자 | 성능 측정 방법(`npm run perf`)과 12주차 결과 |
@@ -142,7 +142,7 @@ npm run dev          # http://localhost:3000  (/api/v1 → BACKEND_URL 로 프�
 
 ## API 목록
 
-29개 (MVP 15 + 2차 범위 8 + GitHub 연동 6), 기본 경로 `/api/v1`. 요청·응답 스키마와 설명은 Swagger(OpenAPI 3): 운영 https://52.62.183.20.sslip.io/docs · 로컬 `http://localhost:4000/docs`
+29개 (MVP 15 + 2차 범위 8 + GitHub 연동 6), 기본 경로 `/api/v1`. 요청·응답 스키마와 설명은 Swagger(OpenAPI 3): 운영 https://vibesec.online/docs · 로컬 `http://localhost:4000/docs`
 
 **MVP API (15개)**
 
