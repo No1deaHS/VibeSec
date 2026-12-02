@@ -71,6 +71,12 @@ function LoginForm() {
           회원가입
         </Link>
       </p>
+      <p className="mt-2 text-center text-sm text-ink-2">
+        처음 써 보시나요?{" "}
+        <Link href="/tryout" className="font-medium text-accent">
+          체험 안내
+        </Link>
+      </p>
     </Card>
   );
 }

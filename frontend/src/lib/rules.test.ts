@@ -32,9 +32,10 @@ describe("스캔 결과 OWASP 필터", () => {
 });
 
 describe("사이트맵 공개 페이지", () => {
-  it("홈·가이드 목록·가이드 전체·데이터 처리 안내만 넣는다", () => {
-    expect(PUBLIC_PATHS).toHaveLength(RULES.length + 3);
+  it("홈·가이드 목록·가이드 전체·데이터 처리 안내·체험 안내만 넣는다", () => {
+    expect(PUBLIC_PATHS).toHaveLength(RULES.length + 4);
     expect(PUBLIC_PATHS).toContain("/rules/VS-SQLI");
+    expect(PUBLIC_PATHS).toContain("/tryout");
     expect(
       PUBLIC_PATHS.some((p) =>
         /^\/(scans|projects|vulnerabilities|login|signup)/.test(p),

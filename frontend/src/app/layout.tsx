@@ -34,7 +34,13 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8">
             {children}
           </main>
-          <footer className="border-t border-line py-4 text-center text-xs text-muted">
+          <footer className="flex justify-center gap-4 border-t border-line py-4 text-xs text-muted">
+            <Link
+              href="/tryout"
+              className="font-medium text-accent hover:underline"
+            >
+              체험 안내
+            </Link>
             <Link href="/privacy" className="hover:text-ink">
               데이터 처리 안내
             </Link>

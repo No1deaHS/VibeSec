@@ -38,6 +38,9 @@ export default function Home() {
           <LinkButton href="/rules" variant="secondary">
             탐지 규칙 보기
           </LinkButton>
+          <LinkButton href="/tryout" variant="ghost">
+            체험 안내
+          </LinkButton>
         </div>
       </section>
       <section className="mt-14 grid gap-4 sm:grid-cols-3">

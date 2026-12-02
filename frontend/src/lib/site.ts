@@ -11,4 +11,5 @@ export const PUBLIC_PATHS = [
   "/rules",
   ...RULES.map((rule) => `/rules/${rule.code}`),
   "/privacy",
+  "/tryout",
 ];
