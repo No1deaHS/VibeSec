@@ -2,7 +2,7 @@
 
 GitHub App 을 설치한 저장소에서 PR 이 열리거나 커밋이 추가되면, VibeSec 이 **바뀐 파일만** 스캔하고 결과 요약을 PR 코멘트로 남깁니다.
 이 문서는 GitHub 화면에서 할 일(클릭 순서)과 서버에서 할 일(명령)을 순서대로 적었습니다.
-서버 접속·기본 배포는 [DEPLOY.md](DEPLOY.md) 를 따릅니다. 아래 주소는 지금 서버 `https://52.62.183.20.sslip.io` 기준입니다.
+서버 접속·기본 배포는 [DEPLOY.md](DEPLOY.md) 를 따릅니다. 아래 주소는 지금 서버 `https://vibesec.online` 기준입니다.
 
 > 표기: **PC** = Windows PowerShell, **서버** = ssh 로 접속한 Ubuntu (`dc` 는 DEPLOY.md 4-4 의 별칭), **GitHub** = 브라우저.
 
@@ -28,7 +28,7 @@ GitHub ──Webhook──▶ POST /api/v1/webhooks/github   서명(X-Hub-Signat
 
 ## 1. 준비물
 
-- DEPLOY.md 대로 배포된 서버 (`https://52.62.183.20.sslip.io` 가 열림)
+- DEPLOY.md 대로 배포된 서버 (`https://vibesec.online` 가 열림)
 - VibeSec 계정 하나 (설치를 연결할 계정). 끝나는 기준 ④ 확인용으로 **다른 계정 하나**도 있으면 좋습니다.
 - GitHub 계정, 그리고 테스트용 **개인 저장소** (6장에서 만듭니다)
 
@@ -66,14 +66,14 @@ GitHub:
 | 칸 | 값 |
 |---|---|
 | GitHub App name | 전 세계에서 하나뿐인 이름. 예: `VibeSec Kim` (주소 이름 slug 는 `vibesec-kim` 이 됨) |
-| Homepage URL | `https://52.62.183.20.sslip.io` |
+| Homepage URL | `https://vibesec.online` |
 | Identifying and authorizing users → Callback URL | **비워 둠** |
 | Request user authorization (OAuth) during installation | **체크하지 않음** (체크하면 Setup URL 을 쓸 수 없음) |
 | Enable Device Flow | 체크하지 않음 |
-| Post installation → Setup URL | `https://52.62.183.20.sslip.io/settings/github/setup` |
+| Post installation → Setup URL | `https://vibesec.online/settings/github/setup` |
 | Redirect on update | **체크** (저장소 선택을 바꾸면 VibeSec 으로 돌아옴) |
 | Webhook → Active | **체크** |
-| Webhook URL | `https://52.62.183.20.sslip.io/api/v1/webhooks/github` |
+| Webhook URL | `https://vibesec.online/api/v1/webhooks/github` |
 | Webhook secret | 2장에서 복사한 값 |
 | SSL verification | Enable (기본값) |
 
@@ -157,7 +157,7 @@ GitHub — 테스트 저장소 만들기:
 1. 오른쪽 위 **+** → **New repository** → 이름 `vibesec-pr-test`, **Private**, **Add a README file** 체크 → **Create repository**
 
 VibeSec (브라우저):
-1. `https://52.62.183.20.sslip.io` 로그인 → 위 메뉴 **설정** → **GitHub 연결**
+1. `https://vibesec.online` 로그인 → 위 메뉴 **설정** → **GitHub 연결**
 2. GitHub 설치 화면에서 **내 개인 계정**을 고름 → **Only select repositories** → `vibesec-pr-test` → **Install**
 3. VibeSec `GitHub 연결` 화면으로 돌아와 "✅ … 의 설치를 연결했습니다" 가 보임 → **설정으로**
 - [ ] 설정 화면에 내 계정과 `vibesec-pr-test` 저장소가 보인다
@@ -210,7 +210,7 @@ GitHub (같은 PR):
 
 PC (PowerShell) — 서명이 틀린 요청:
 ```powershell
-curl.exe -s -o NUL -w "%{http_code}`n" -X POST https://52.62.183.20.sslip.io/api/v1/webhooks/github -H "content-type: application/json" -H "x-github-event: ping" -H "x-github-delivery: manual-test-1" -H "x-hub-signature-256: sha256=0000" --data "{}"
+curl.exe -s -o NUL -w "%{http_code}`n" -X POST https://vibesec.online/api/v1/webhooks/github -H "content-type: application/json" -H "x-github-event: ping" -H "x-github-delivery: manual-test-1" -H "x-hub-signature-256: sha256=0000" --data "{}"
 ```
 - [ ] `401`
 
