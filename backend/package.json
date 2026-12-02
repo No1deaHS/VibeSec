@@ -20,7 +20,8 @@
     "export:rules": "tsx scripts/export-rules.ts",
     "validate:external": "tsx scripts/external-validation.ts",
     "self-scan": "tsx scripts/self-scan.ts",
-    "perf": "tsx scripts/perf/index.ts"
+    "perf": "tsx scripts/perf/index.ts",
+    "reset-password": "tsx scripts/reset-password.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",
