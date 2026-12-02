@@ -19,21 +19,25 @@ export function Nav() {
 
   return (
     <header className="border-b border-line bg-surface">
-      <nav className="mx-auto flex h-14 max-w-6xl items-center gap-6 px-4">
-        <Link href="/" className="font-semibold tracking-tight">
+      {/* 작은 화면: 1줄 로고 + 로그인 영역, 2줄 메뉴(가로 스크롤). md 이상: 한 줄(h-14) */}
+      <nav className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 px-4 pt-2 md:h-14 md:flex-nowrap md:pt-0">
+        <Link
+          href="/"
+          className="order-1 shrink-0 font-semibold tracking-tight whitespace-nowrap"
+        >
           VibeSec
         </Link>
-        <ul className="flex gap-1 text-sm">
+        <ul className="order-3 flex w-full gap-1 overflow-x-auto py-2 text-sm [scrollbar-width:none] md:order-2 md:w-auto md:overflow-visible md:py-0 [&::-webkit-scrollbar]:hidden">
           {LINKS.map((link) => {
             const active =
               link.href === "/scans"
                 ? pathname === "/scans" || /^\/scans\/\d/.test(pathname)
                 : pathname.startsWith(link.href);
             return (
-              <li key={link.href}>
+              <li key={link.href} className="shrink-0">
                 <Link
                   href={link.href}
-                  className={`rounded-md px-2.5 py-1.5 ${active ? "bg-plane font-medium text-ink" : "text-ink-2 hover:text-ink"}`}
+                  className={`block rounded-md px-2.5 py-1.5 whitespace-nowrap ${active ? "bg-plane font-medium text-ink" : "text-ink-2 hover:text-ink"}`}
                 >
                   {link.label}
                 </Link>
@@ -41,11 +45,11 @@ export function Nav() {
             );
           })}
         </ul>
-        <div className="ml-auto flex items-center gap-2 text-sm">
+        <div className="order-2 ml-auto flex shrink-0 items-center gap-2 text-sm md:order-3">
           {ready && token ? (
             <button
               type="button"
-              className="rounded-md px-2.5 py-1.5 text-ink-2 hover:text-ink"
+              className="rounded-md px-2.5 py-1.5 whitespace-nowrap text-ink-2 hover:text-ink"
               onClick={async () => {
                 await signOut();
                 router.push("/login");
@@ -57,13 +61,13 @@ export function Nav() {
             <>
               <Link
                 href="/login"
-                className="rounded-md px-2.5 py-1.5 text-ink-2 hover:text-ink"
+                className="rounded-md px-2.5 py-1.5 whitespace-nowrap text-ink-2 hover:text-ink"
               >
                 로그인
               </Link>
               <Link
                 href="/signup"
-                className="rounded-md bg-accent px-3 py-1.5 font-medium text-accent-ink"
+                className="rounded-md bg-accent px-3 py-1.5 font-medium whitespace-nowrap text-accent-ink"
               >
                 회원가입
               </Link>
