@@ -7,6 +7,7 @@
 | 서비스 주소 | **https://52.62.183.20.sslip.io** |
 | API 문서 (Swagger) | https://52.62.183.20.sslip.io/docs |
 | 사용법 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) |
+| 체험 안내 (로그인 없이, 만족도 설문 포함) | https://52.62.183.20.sslip.io/tryout |
 
 ## 핵심 기능
 
@@ -28,7 +29,7 @@
 | 탐지 정확도: 내부 벤치마크 | 80% 이상 | **276건** Precision·Recall **100%** | `npm run benchmark` (CI 게이트) |
 | 탐지 정확도: 외부 검증 (Juice Shop·NodeGoat·DVNA) | 80% 이상 | Recall **32/32 (100%)** · Precision 정적 단계 **85.7%** → AI 판정 후 **100%** | `npm run validate:external` |
 | 조회 API 응답 시간 | p95 500ms 이하 | p95 **15ms 이내** (스캔 200개·취약점 2만 건) | `npm run perf` |
-| 테스트 | — | **530개** (backend 464 + frontend 66), PR 마다 CI | `npm test` |
+| 테스트 | — | **534개** (backend 464 + frontend 70), PR 마다 CI | `npm test` |
 | 배포 | 배포 URL | AWS Lightsail 한 대, docker compose + Caddy(HTTPS) | [docs/DEPLOY.md](docs/DEPLOY.md) |
 
 ## 문서
@@ -317,6 +318,7 @@ npm run lint && npm run typecheck
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
 - `test/github.test.ts`: 가짜 GitHub 서버(`test/fake-github.ts`, App JWT 를 공개 키로 검증·저장소로 좁힌 설치 토큰 확인) + 실제 워커로 Webhook 서명 401·Delivery 중복 200·실패 전달 재처리, 설치 연결(state 검증·위조 방지 409·다른 계정 409), PR 스캔(삭제·미지원·큰 파일 처리, 포크 PR)과 코멘트 작성·갱신·숨은 표식으로 찾기·이전 커밋 결과로 덮어쓰지 않기, 다른 사용자 404, 설치 삭제 정리, 시간당 한도
 - `frontend/src/lib/github-setup.test.ts`: GitHub Setup URL 쿼리(설치·승인 대기·저장소 변경·잘못된 값) 해석
+- `frontend/src/lib/survey.test.ts`: 체험 안내(`/tryout`) 만족도 설문의 응답 글 만들기 (문항 순서, 선택 문항 비움, 빠진 점수 문항 안내, 1~5 밖의 값)
 - `frontend/src/lib/pull-request.test.ts`: 결과 화면의 "PR 로 돌아가기" (PR 스캔만 표시, http(s) 가 아닌 주소는 링크로 만들지 않음)
 
 통합 테스트는 이름이 `_test` 로 끝나는 DB 에만 연결합니다 (`TEST_DATABASE_URL`).
