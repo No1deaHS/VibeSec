@@ -101,7 +101,7 @@ const METRICS = [
     value: "15ms 이내",
     note: "스캔 200개·취약점 2만 건 기준 p95 (서버 내부 처리 시간)",
   },
-  { item: "자동 테스트", value: "534개", note: "PR마다 자동 실행" },
+  { item: "자동 테스트", value: "543개", note: "PR마다 자동 실행" },
 ];
 
 const TASKS: Array<{ title: string; body: string; optional?: boolean }> = [

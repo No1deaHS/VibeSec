@@ -29,7 +29,7 @@
 | 탐지 정확도: 내부 벤치마크 | 80% 이상 | **276건** Precision·Recall **100%** | `npm run benchmark` (CI 게이트) |
 | 탐지 정확도: 외부 검증 (Juice Shop·NodeGoat·DVNA) | 80% 이상 | Recall **32/32 (100%)** · Precision 정적 단계 **85.7%** → AI 판정 후 **100%** | `npm run validate:external` |
 | 조회 API 응답 시간 | p95 500ms 이하 | p95 **15ms 이내** (스캔 200개·취약점 2만 건) | `npm run perf` |
-| 테스트 | — | **534개** (backend 464 + frontend 70), PR 마다 CI | `npm test` |
+| 테스트 | — | **543개** (backend 473 + frontend 70), PR 마다 CI | `npm test` |
 | 배포 | 배포 URL | AWS Lightsail 한 대, docker compose + Caddy(HTTPS) | [docs/DEPLOY.md](docs/DEPLOY.md) |
 
 ## 문서
@@ -100,7 +100,7 @@ GitHub ──Webhook──▶ API: 서명 검증 → webhook_events 기록 → �
 | `backend/src/github` | GitHub App: API 클라이언트(App JWT·설치 토큰, `client.ts`), Webhook 서명 검증·이벤트 해석(`webhook.ts`), PR 파일 내려받기·스캔·코멘트(`pr-scan.ts`, `comment.ts`) |
 | `backend/src/report` | 보고서 생성: HTML(`html.ts`)·SARIF(`sarif.ts`) |
 | `backend/src/benchmark` | 탐지 정확도 벤치마크 (코드 규칙 16종 × 취약·안전 사례 + HTML·DOM XSS·외부 검증 유형 등 추가 사례 = 276건) |
-| `backend/scripts` | 벤치마크 표, 외부 검증, self-scan, 성능 측정(`perf/`, [docs/PERFORMANCE.md](docs/PERFORMANCE.md)) |
+| `backend/scripts` | 벤치마크 표, 외부 검증, self-scan, 성능 측정(`perf/`, [docs/PERFORMANCE.md](docs/PERFORMANCE.md)), 관리자용 비밀번호 초기화 로컬 실행(`reset-password.ts`, 본체는 `src/admin/`) |
 | `frontend/src` | Next.js App Router 화면 |
 
 ### 기술 스택
@@ -307,6 +307,7 @@ npm run validate:external   # 공개 취약 프로젝트로 외부 검증 (처�
 npm run validate:external -- --ai --dry-run   # AI 판정 단계의 예상 호출 수·비용만 (API 호출 없음)
 npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
 npm run perf        # 성능 측정 표 (테스트 DB 를 비우고 고정 데이터로 측정, docs/PERFORMANCE.md)
+npm run reset-password -- <사용자이메일>   # 관리자용 비밀번호 초기화 (개발 DB, 운영은 docs/DEPLOY.md 12장)
 npm run lint && npm run typecheck
 ```
 
@@ -317,6 +318,7 @@ npm run lint && npm run typecheck
 - `frontend/src/lib/security-headers.test.ts`: 페이지 보안 헤더(CSP·X-Frame-Options·X-Content-Type-Options·Referrer-Policy·Permissions-Policy) 설정
 - `test/worker.test.ts`: 워커 2개 동시 실행 시 중복 처리 0건, 재시도/실패 기록, AI 판정 묶기·사용자별 재사용, 마이그레이션 간 RLS, 복구·정리 작업
 - `test/github.test.ts`: 가짜 GitHub 서버(`test/fake-github.ts`, App JWT 를 공개 키로 검증·저장소로 좁힌 설치 토큰 확인) + 실제 워커로 Webhook 서명 401·Delivery 중복 200·실패 전달 재처리, 설치 연결(state 검증·위조 방지 409·다른 계정 409), PR 스캔(삭제·미지원·큰 파일 처리, 포크 PR)과 코멘트 작성·갱신·숨은 표식으로 찾기·이전 커밋 결과로 덮어쓰지 않기, 다른 사용자 404, 설치 삭제 정리, 시간당 한도
+- `test/reset-password.test.ts`: 관리자용 비밀번호 초기화 — 임시 비밀번호로 로그인, 예전 비밀번호·모든 Refresh Token 무효, DB 에 평문 없음, 없는 계정·사용법 오류의 종료 코드, 임시 비밀번호는 출력에 한 번만, HTTP 라우트로 노출 안 됨
 - `frontend/src/lib/github-setup.test.ts`: GitHub Setup URL 쿼리(설치·승인 대기·저장소 변경·잘못된 값) 해석
 - `frontend/src/lib/survey.test.ts`: 체험 안내(`/tryout`) 만족도 설문의 응답 글 만들기 (문항 순서, 선택 문항 비움, 빠진 점수 문항 안내, 1~5 밖의 값)
 - `frontend/src/lib/pull-request.test.ts`: 결과 화면의 "PR 로 돌아가기" (PR 스캔만 표시, http(s) 가 아닌 주소는 링크로 만들지 않음)
@@ -366,6 +368,11 @@ npm run lint && npm run typecheck
 - **운영 모니터링**: 지금은 `docker compose logs`·헬스체크·재시작 정책뿐입니다. 오류 알림·지표 수집(업타임 확인, 로그 모으기) 도구를 붙일 예정입니다.
 - **성능·확장**: 서버 한 대 구성입니다. 사용량이 늘면 워커 수 조정·성능 최적화와 함께 여러 대(쿠버네티스 등)로 나누는 것을 검토합니다.
 - **백업 외부 보관**: 백업이 서버 디스크(`/var/backups/vibesec`)에만 남으므로 오브젝트 스토리지 등 다른 곳으로 자동 복사합니다.
+- **이메일 기반 비밀번호 재설정(메일 발송·토큰 만료·요청 제한)**: 지금은 아이디(가입 이메일)나 비밀번호를 잊으면 로그인 화면 안내대로 관리자에게 문의하고, 관리자가 서버에서 임시 비밀번호를 만들어 전달합니다(`docs/DEPLOY.md` 12장). 이어서 다음을 넣을 예정입니다.
+  - 가입 이메일로 재설정 링크 보내기 (일회용·짧게 만료되는 토큰은 해시로만 저장)
+  - 이메일·IP 단위 요청 제한
+  - 가입 여부가 드러나지 않는 같은 응답
+  - 로그인한 뒤 비밀번호를 바꾸는 화면 (지금은 없어 임시 비밀번호를 계속 씀)
 - **성능 다음 단계**: 12주차 측정에서 개선이 필요한 API 가 없어([docs/PERFORMANCE.md](docs/PERFORMANCE.md)) 다음은 하지 않았습니다.
   - 캐시(Redis 등) 도입과 서버 사양 변경: 조회 API 의 p95 가 15ms 안팎이라 지금은 필요 없습니다.
   - 프런트엔드 성능과 운영 서버(Lightsail 2vCPU) 측정: 이번에는 로컬 PC 에서 백엔드만 쟀습니다.
