@@ -1,0 +1,19 @@
+{
+  "name": "sample-shop",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "api": "node server/index.js"
+  },
+  "dependencies": {
+    "express": "4.21.2",
+    "lodash": "4.17.15",
+    "next": "15.5.29",
+    "pg": "8.13.1",
+    "react": "19.1.2",
+    "react-dom": "19.1.2"
+  }
+}

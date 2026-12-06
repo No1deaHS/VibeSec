@@ -308,6 +308,7 @@ npm run validate:external -- --ai --dry-run   # AI 판정 단계의 예상 호�
 npm run self-scan   # VibeSec 스캐너로 backend/src·frontend/src 자체 점검 (판정 기록 scripts/self-scan-triage.ts 에 없는 새 탐지가 있으면 실패)
 npm run perf        # 성능 측정 표 (테스트 DB 를 비우고 고정 데이터로 측정, docs/PERFORMANCE.md)
 npm run reset-password -- <사용자이메일>   # 관리자용 비밀번호 초기화 (개발 DB, 운영은 docs/DEPLOY.md 12장)
+npm run demo:zip    # 시연용 샘플(demo/sample-shop, 일부러 취약한 코드)을 업로드용 zip 으로 (커밋 안 함, demo/sample-shop/README.md)
 npm run lint && npm run typecheck
 ```
 
